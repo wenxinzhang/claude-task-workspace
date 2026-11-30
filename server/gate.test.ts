@@ -244,6 +244,24 @@ describe('规格', () => {
     expect(outOfScope(['web/src/pages/a.tsx'], ['web/src/pages'], 'web')).toEqual([]);
     expect(outOfScope(['anything.ts'], [])).toEqual([]);
   });
+
+  it('outOfScope：条目写成「路径：说明」时只取全角冒号前的路径；「不改」开头的条目不当作允许范围', () => {
+    // a8ccd599 的规格原文：前 3 条是「路径：说明」，后 3 条是排除说明
+    const scope = [
+      'backend/services/profile_service.py：新增阶段兜底函数（含 STAGE_BY_LIFECYCLE 映射），改 project_profile 的 515、535、565 行',
+      'backend/services/profile_detail.py：_project_rows 查询补取 lifecycle_class 并用兜底取阶段',
+      '新增 tests/test_profile_stage_fallback.py：读源码断言或独立加载函数，不连数据库',
+      '不改：backend/legacy_server.py 的 EFFECTIVE_STAGE_SQL 和 effective_stage()',
+      '不改：frontend（前端只显示后端返回的 facts.stage 和 tags）',
+      '不改：数据库里的 current_stage 原值，不做回填',
+    ];
+    const changed = ['backend/services/profile_detail.py', 'backend/services/profile_service.py', 'tests/test_profile_stage_fallback.py'];
+    expect(outOfScope(changed, scope)).toEqual([]);
+    // 容错不能放宽范围：范围外的文件、「不改」里提到的文件仍判为超范围
+    expect(outOfScope(['backend/other.py'], scope)).toEqual(['backend/other.py']);
+    expect(outOfScope(['backend/legacy_server.py'], scope)).toEqual(['backend/legacy_server.py']);
+    expect(outOfScope(['frontend/src/a.ts'], scope)).toEqual(['frontend/src/a.ts']);
+  });
 });
 
 describe('验收项全是人工验证', () => {

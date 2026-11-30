@@ -123,12 +123,17 @@ export function specHash(spec: Spec): string {
  * 找出不在确认范围内的改动文件。
  * files 相对 git 仓库根目录；范围条目可能相对仓库根目录，也可能相对代码目录（prefix 是代码目录在仓库中的相对路径），两种都认。
  * 范围为空表示未限定，返回空数组。
+ * 容错代理常见的写法（只在匹配时处理，不改规格里保存的原文）：
+ * - 「不改」开头的条目是排除说明，不当作允许范围
+ * - 「路径：说明」只取全角冒号前的路径；半角冒号可能是路径的一部分（盘符），不截断
+ * - 路径前的「新增」「修改」去掉
  */
 export function outOfScope(files: string[], scope: string[], prefix = ''): string[] {
   const fold = (s: string) => (process.platform === 'win32' ? s.toLowerCase() : s);
   const base = normalizeScopeEntry(prefix);
   const entries = scope
-    .map(normalizeScopeEntry)
+    .filter((e) => !/^\s*不改/.test(e))
+    .map((e) => normalizeScopeEntry(e.split('：')[0].replace(/^\s*(新增|修改)\s*/, '')))
     .filter(Boolean)
     .flatMap((e) => (base ? [e, `${base}/${e}`] : [e]))
     .map(fold);
