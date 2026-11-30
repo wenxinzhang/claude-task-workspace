@@ -13,7 +13,7 @@ import { analysisPrompt, CONTINUE_NOTE, historySection, implementPrompt, memoryS
 import { openQuestions } from './shared.ts';
 import { runShell } from './shell.ts';
 import { splitSkills, stageSkills } from './skills.ts';
-import { normalizeSpec, renderSpec, SPEC_SCHEMA, specHash } from './spec.ts';
+import { normalizeSpec, outOfScope, renderSpec, SPEC_SCHEMA, specHash } from './spec.ts';
 import type { Store } from './store.ts';
 import { defaultEnv, type ExecConfig, type GateResult, type Preflight, type Project, type QueueStatus, type RunEvidence, type RunProgress, type Stage, type Task } from './types.ts';
 
@@ -383,6 +383,21 @@ export class Queue extends EventEmitter {
       if (snap) for (const file of leftover) snap.dirty.delete(file);
       if (!snap) log('代码目录不是 git 仓库：无法核对本任务的改动，也不会自动提交');
       else if (snap.dirty.size) log(`执行前已有 ${snap.dirty.size} 个未提交的改动，这些文件不会算作本任务的改动`);
+      // 确认范围与执行前已脏的文件相交：改到它们必然被门禁 hold 转人工。在实现开始前停下，不白跑一轮实现+验证
+      const scope = this.store.get(id)?.spec?.scope ?? [];
+      if (!follow && snap && scope.length) {
+        const prefix = path.relative(snap.root, workdir).replace(/\\/g, '/');
+        const clash = [...snap.dirty.keys()].filter((f) => !outOfScope([f], scope, prefix).length);
+        if (clash.length) {
+          runner.running = false;
+          runner.autoPause = false;
+          this.setHeld(task.projectId, true);
+          const err = `改动范围与执行前已有的未提交改动相交：${clash.slice(0, 8).join('、')}${clash.length > 8 ? ' 等' : ''}。先在代码目录里提交或还原这些文件，再重试本任务；否则实现改到它们会被门禁转人工`;
+          log(`队列已暂停：${err}`);
+          this.store.setStatus(id, 'blocked', { error: err });
+          return;
+        }
+      }
 
       const { files, dirs } = await this.prepareFiles(this.store.get(id)!, log);
       const images = files.filter((f) => f.isImage).map((f) => f.path);

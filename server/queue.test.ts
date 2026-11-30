@@ -856,6 +856,44 @@ describe('流转方式：自动确认、自动开工、失败后的改动归属'
     expect(t.status).toBe('blocked');
     expect([...(t.leftover ?? [])].sort()).toEqual(['src/a.ts', 'src/new.ts']);
   }, 40_000);
+
+  it('确认范围与执行前已有的未提交改动相交：开工前就判异常并暂停队列，不进入实现', async () => {
+    const ctx = await setup({
+      implement: () => {
+        throw new Error('不该进入实现');
+      },
+    });
+    // 范围是 src，执行前 src/a.ts 已被改动
+    edit(ctx.workdir, 'src/a.ts', 'export const a = 5;\n');
+    const id = ctx.addTodo();
+    ctx.queue.start(ctx.project.id);
+    const t = await ctx.settled(id);
+    expect(t.status).toBe('blocked');
+    expect(t.error).toContain('改动范围与执行前已有的未提交改动相交');
+    expect(t.error).toContain('src/a.ts');
+    expect(ctx.calls).not.toContain('implement');
+    expect(ctx.store.getProject(ctx.project.id)!.queueHeld).toBe(true);
+  }, 40_000);
+
+  it('执行前已有的未提交改动都在范围外：不拦，照常实现', async () => {
+    const ctx = await setup({
+      implement: (req) => {
+        edit(req.cwd, 'src/a.ts', 'export const a = 2;\n');
+        return { ok: true, text: '改好了', evidence: evidence('implement', 5) };
+      },
+      verify: report([
+        ['AC1', 'pass', 'tsc 退出码 0'],
+        ['AC2', 'unverified', '需要部署后看'],
+      ]),
+    });
+    edit(ctx.workdir, 'README.md', '别人留下的改动\n');
+    const id = ctx.addTodo();
+    ctx.queue.start(ctx.project.id);
+    const t = await ctx.settled(id);
+    expect(ctx.calls).toContain('implement');
+    expect(t.status).not.toBe('blocked');
+    expect(t.error ?? '').not.toContain('相交');
+  }, 40_000);
 });
 
 describe('验收项截断留痕', () => {
