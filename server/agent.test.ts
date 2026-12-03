@@ -145,42 +145,67 @@ const request = (over: Partial<AgentRequest> = {}): AgentRequest => ({
 const emit = (events: unknown[]) => events.map((e) => `console.log(${JSON.stringify(JSON.stringify(e))});`).join('\n');
 
 describe('runAgent', () => {
-  it('Codex 重连后收到完成事件并正常退出：保留重连日志，解析成功结果', async () => {
-    const retry = 'Reconnecting... 3/5 (stream disconnected before completion: tls handshake eof)';
-    const s = scripted(emit([
-      { type: 'error', message: retry },
-      { type: 'item.completed', item: { id: 'result', type: 'agent_message', text: '{"goal":"修复完成"}' } },
-      { type: 'turn.completed' },
-    ]));
+  const codexExec = { ...DEFAULT_EXEC, provider: 'codex' as const };
+  const waiting = 'Reconnecting... waiting for network (Connection failed: error sending request)';
+  const handshake = 'Reconnecting... 3/5 (stream disconnected before completion: tls handshake eof)';
+  const retryEvent = (message: string) => ({ type: 'error', message });
+  const reply = { type: 'item.completed', item: { id: 'result', type: 'agent_message', text: '{"goal":"修复完成"}' } };
+  const completed = { type: 'turn.completed' };
+
+  it.each([
+    { name: '正常完成', retries: [] },
+    { name: '一次 TLS 重连后完成', retries: [handshake] },
+    { name: '多次 TLS 重连后完成', retries: [handshake.replace('3/5', '2/5'), handshake] },
+    { name: '等待网络后完成', retries: [waiting] },
+  ])('Codex 回归：$name，正常退出并返回结果', async ({ retries }) => {
+    const s = scripted(emit([...retries.map(retryEvent), reply, completed]));
     try {
       const logs: string[] = [];
       const res = await runAgent(request({
-        exec: { ...DEFAULT_EXEC, provider: 'codex' },
+        exec: codexExec,
         schema: { type: 'object' },
         onLog: (line) => logs.push(line),
       }), { ...s.driver, parse: parseCodexLine });
       expect(res).toMatchObject({ ok: true, structured: { goal: '修复完成' }, evidence: { turns: 1 } });
-      expect(logs.some((line) => line.includes(retry))).toBe(true);
+      expect(logs.filter((line) => line.includes('Reconnecting'))).toEqual(retries.map((message) => expect.stringContaining(message)));
     } finally {
       s.cleanup();
     }
   });
 
   it.each([
-    { name: '重连后没有完成事件', events: [], code: 0, error: 'Reconnecting...' },
-    { name: '重连后回合失败', events: [{ type: 'turn.failed', error: { message: '订阅额度不足' } }], code: 0, error: '订阅额度不足' },
-    { name: '回合完成但进程异常退出', events: [{ type: 'turn.completed' }], code: 2, error: '退出码 2' },
-    { name: '完成事件不会掩盖独立错误', events: [{ type: 'error', message: '认证失败' }, { type: 'turn.completed' }], code: 0, error: '认证失败' },
-  ])('Codex $name 仍失败', async ({ events, code, error }) => {
-    const s = scripted(emit([
-      { type: 'error', message: 'Reconnecting... waiting for network (Connection failed: error sending request)' },
-      { type: 'item.completed', item: { id: 'result', type: 'agent_message', text: '已有输出' } },
-      ...events,
-    ]) + `\nprocess.exitCode = ${code};`);
+    { name: '重连后没有完成事件', events: [retryEvent(waiting), reply], code: 0, error: waiting },
+    { name: '多次重连都未恢复', events: [retryEvent(waiting), retryEvent(handshake), reply], code: 2, error: handshake },
+    { name: '重连后回合失败', events: [retryEvent(waiting), reply, { type: 'turn.failed', error: { message: '订阅额度不足' } }], code: 0, error: '订阅额度不足' },
+    { name: '回合完成但进程异常退出', events: [retryEvent(waiting), reply, completed], code: 2, error: '退出码 2' },
+    { name: '完成后又重连且未恢复', events: [retryEvent(waiting), reply, completed, retryEvent(handshake)], code: 0, error: handshake },
+    { name: '真正错误发生在重连前', events: [retryEvent('认证失败'), retryEvent(waiting), reply, completed], code: 0, error: '认证失败' },
+    { name: '真正错误发生在重连后', events: [retryEvent(waiting), retryEvent('认证失败'), reply, completed], code: 0, error: '认证失败' },
+    { name: '重连完成但没有有效输出', events: [retryEvent(waiting), completed], code: 0, error: '代理没有任何输出' },
+  ])('Codex 回归：$name，仍返回失败', async ({ events, code, error }) => {
+    const s = scripted(emit(events) + `\nprocess.exitCode = ${code};`);
     try {
-      const res = await runAgent(request({ exec: { ...DEFAULT_EXEC, provider: 'codex' } }), { ...s.driver, parse: parseCodexLine });
-      expect(res.ok).toBe(false);
-      expect(res.text).toContain(error);
+      const res = await runAgent(request({ exec: codexExec }), { ...s.driver, parse: parseCodexLine });
+      expect(res).toMatchObject({ ok: false, text: expect.stringContaining(error) });
+    } finally {
+      s.cleanup();
+    }
+  });
+
+  it.each([
+    { name: '主动取消', cancel: true, error: '已手动停止' },
+    { name: '等待退出超时', cancel: false, error: '执行超时' },
+  ])('Codex 回归：完成事件不能覆盖$name', async ({ cancel, error }) => {
+    const abort = new AbortController();
+    const s = scripted(emit([retryEvent(waiting), reply, completed]) + '\nsetInterval(() => {}, 1000);');
+    try {
+      const res = await runAgent(request({
+        exec: codexExec,
+        signal: abort.signal,
+        timeoutMs: cancel ? 5000 : 1000,
+        onLog: (line) => { if (cancel && line === '完成') abort.abort(); },
+      }), { ...s.driver, parse: parseCodexLine });
+      expect(res).toMatchObject({ ok: false, text: expect.stringContaining(error), evidence: { turns: 1 } });
     } finally {
       s.cleanup();
     }
