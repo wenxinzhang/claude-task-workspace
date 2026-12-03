@@ -145,6 +145,47 @@ const request = (over: Partial<AgentRequest> = {}): AgentRequest => ({
 const emit = (events: unknown[]) => events.map((e) => `console.log(${JSON.stringify(JSON.stringify(e))});`).join('\n');
 
 describe('runAgent', () => {
+  it('Codex 重连后收到完成事件并正常退出：保留重连日志，解析成功结果', async () => {
+    const retry = 'Reconnecting... 3/5 (stream disconnected before completion: tls handshake eof)';
+    const s = scripted(emit([
+      { type: 'error', message: retry },
+      { type: 'item.completed', item: { id: 'result', type: 'agent_message', text: '{"goal":"修复完成"}' } },
+      { type: 'turn.completed' },
+    ]));
+    try {
+      const logs: string[] = [];
+      const res = await runAgent(request({
+        exec: { ...DEFAULT_EXEC, provider: 'codex' },
+        schema: { type: 'object' },
+        onLog: (line) => logs.push(line),
+      }), { ...s.driver, parse: parseCodexLine });
+      expect(res).toMatchObject({ ok: true, structured: { goal: '修复完成' }, evidence: { turns: 1 } });
+      expect(logs.some((line) => line.includes(retry))).toBe(true);
+    } finally {
+      s.cleanup();
+    }
+  });
+
+  it.each([
+    { name: '重连后没有完成事件', events: [], code: 0, error: 'Reconnecting...' },
+    { name: '重连后回合失败', events: [{ type: 'turn.failed', error: { message: '订阅额度不足' } }], code: 0, error: '订阅额度不足' },
+    { name: '回合完成但进程异常退出', events: [{ type: 'turn.completed' }], code: 2, error: '退出码 2' },
+    { name: '完成事件不会掩盖独立错误', events: [{ type: 'error', message: '认证失败' }, { type: 'turn.completed' }], code: 0, error: '认证失败' },
+  ])('Codex $name 仍失败', async ({ events, code, error }) => {
+    const s = scripted(emit([
+      { type: 'error', message: 'Reconnecting... waiting for network (Connection failed: error sending request)' },
+      { type: 'item.completed', item: { id: 'result', type: 'agent_message', text: '已有输出' } },
+      ...events,
+    ]) + `\nprocess.exitCode = ${code};`);
+    try {
+      const res = await runAgent(request({ exec: { ...DEFAULT_EXEC, provider: 'codex' } }), { ...s.driver, parse: parseCodexLine });
+      expect(res.ok).toBe(false);
+      expect(res.text).toContain(error);
+    } finally {
+      s.cleanup();
+    }
+  });
+
   it('从事件流统计工具调用和权限拒绝，取出结构化输出', async () => {
     const s = scripted(
       emit([

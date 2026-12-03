@@ -41,6 +41,8 @@ export interface StreamEvent {
   turns?: number;
   costUsd?: number;
   error?: string;
+  /** 暂存的重连错误。收到正常完成事件后以 null 清除。 */
+  retryError?: string | null;
   final?: { ok: boolean; text: string; structured?: unknown };
 }
 
@@ -122,6 +124,7 @@ export async function runAgent(req: AgentRequest, driver: Driver = DRIVERS[req.e
   let turns: number | undefined;
   let costUsd: number | undefined;
   let error: string | undefined;
+  let retryError: string | null | undefined;
   let final: StreamEvent['final'];
 
   const evidence = (): RunEvidence => ({
@@ -173,6 +176,7 @@ export async function runAgent(req: AgentRequest, driver: Driver = DRIVERS[req.e
         if (ev.turns !== undefined) turns = (turns ?? 0) + ev.turns;
         if (ev.costUsd !== undefined) costUsd = ev.costUsd;
         if (ev.error) error = ev.error;
+        if (ev.retryError !== undefined) retryError = ev.retryError;
         if (ev.final) final = ev.final;
       },
     });
@@ -185,8 +189,8 @@ export async function runAgent(req: AgentRequest, driver: Driver = DRIVERS[req.e
       const structured = req.schema ? (final.structured ?? extractJson(final.text)) : undefined;
       return { ok: final.ok, text: final.text, structured, evidence: evidence() };
     }
-    if (error || proc.code !== 0) {
-      const detail = error ?? `退出码 ${proc.code}${proc.stderrTail ? `\n${proc.stderrTail}` : ''}`;
+    if (error || retryError || proc.code !== 0) {
+      const detail = error ?? retryError ?? `退出码 ${proc.code}${proc.stderrTail ? `\n${proc.stderrTail}` : ''}`;
       return { ok: false, text: detail, evidence: evidence() };
     }
     // 没有 final 事件的驱动：可观测的取最后一段消息，不可观测的取全部输出

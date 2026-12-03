@@ -32,8 +32,12 @@ export function parseCodexLine(line: string): StreamEvent {
   }
   if (msg.type === 'thread.started') return { log: '会话启动（Codex）' };
   if (msg.type === 'turn.failed') return { error: String(msg.error?.message ?? '执行失败'), log: `失败：${msg.error?.message ?? ''}` };
-  if (msg.type === 'error') return { error: String(msg.message ?? '执行出错'), log: `错误：${msg.message ?? ''}` };
-  if (msg.type === 'turn.completed') return { turns: 1, log: '完成' };
+  if (msg.type === 'error') {
+    const error = String(msg.message ?? '执行出错');
+    if (/^Reconnecting(?:\.{3}|…)(?:\s|$)/i.test(error.trim())) return { retryError: error, log: `重连：${error}` };
+    return { error, log: `错误：${error}` };
+  }
+  if (msg.type === 'turn.completed') return { turns: 1, retryError: null, log: '完成' };
   if (msg.type !== 'item.completed' || !msg.item) return {};
 
   const item = msg.item;
