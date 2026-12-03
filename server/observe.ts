@@ -138,11 +138,14 @@ export class ObservationStore extends EventEmitter {
       recurred.resolvedAt = undefined;
       recurred.proposalId = undefined;
       recurred.updatedAt = now;
+      if (isActionable(recurred)) recurred.orcaNotifyAt = now;
       this.scheduleSave();
       this.emit('change');
+      this.emit('new-observation');
       return structuredClone(recurred);
     }
     const rec: Observation = { ...input, id: randomUUID(), at: now, status: 'new', number: this.nextNumber(), updatedAt: now };
+    if (isActionable(rec)) rec.orcaNotifyAt = now;
     this.records.push(rec);
     while (this.records.length > MAX_RECORDS) {
       const index = this.records.findIndex((r) => r !== rec && !this.submitting.has(r.id));
@@ -152,7 +155,19 @@ export class ObservationStore extends EventEmitter {
     }
     this.scheduleSave();
     this.emit('change');
+    this.emit('new-observation');
     return structuredClone(rec);
+  }
+
+  pendingOrcaNotifications(): Observation[] {
+    return structuredClone(this.records.filter((r) => r.orcaNotifyAt !== undefined && isActionable(r)).slice(0, 10));
+  }
+
+  confirmOrcaNotification(id: string, at: number): void {
+    const record = this.records.find((r) => r.id === id && r.orcaNotifyAt === at);
+    if (!record) return;
+    delete record.orcaNotifyAt;
+    this.scheduleSave();
   }
 
   setStatus(id: string, status: ObservationStatus, now = Date.now()): Observation | undefined {

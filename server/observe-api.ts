@@ -1,6 +1,7 @@
 import type { Express, Request, Response } from 'express';
 import type { Observer } from './observer.ts';
-import { canAbandon, effectiveAttribution, fixRoute, type Observation, type ObservationAttribution, type ObservationStatus } from './observe-types.ts';
+import { normalizeProposals } from './optimize.ts';
+import { canAbandon, effectiveAttribution, isActionable, type Observation, type ObservationAttribution, type ObservationStatus } from './observe-types.ts';
 import { cleanSections, observationIssueDraft, observationReview, ISSUE_BODY_LIMIT, ISSUE_TITLE_LIMIT, OBSERVATION_TEXT_LIMIT } from './observation-review.ts';
 import { publishObservationIssue, type PublishObservationIssue } from './observation-issue.ts';
 
@@ -73,7 +74,7 @@ export function registerObserverRoutes(app: Express, observer: Observer, issueOp
     if (projectId && issueOptions?.projectExists && !issueOptions.projectExists(projectId)) throw new Error('所属项目不存在或已归档');
     const owner = optionalText(req.body?.owner, '负责人', 60);
     const source = optionalText(req.body?.source, '发现来源', 120);
-    // 归属显式写上：工具自身的问题会进自动审查（提示词里带章节正文），目标项目和环境的问题只记录不触发审查
+    // 工具自身的问题进入 Orca 诊断，目标项目和环境的问题留在台账。
     const attribution = ATTRIBUTIONS.includes(req.body?.attribution) ? (req.body.attribution as ObservationAttribution) : projectId ? 'project' : 'tool';
     return observer.observations.add({
       projectId,
@@ -165,39 +166,19 @@ export function registerObserverRoutes(app: Express, observer: Observer, issueOp
     if (!p || !canAbandon(p)) throw new Error('只有待确认或应用未成功的提案可以拒绝');
     return observer.proposals.setStatus(req.params.id, 'rejected');
   }));
-  app.post('/api/optimize/run', wrap(async () => {
-    const r = await observer.optimizer.runManual();
-    if (!r.started) throw new Error(r.reason ?? '无法启动诊断');
-    return r;
-  }));
-  // 一键修复：按归属分流。工具问题只诊断这一条并直接应用提案；目标项目问题重新执行关联任务；环境问题改代码修不了
-  app.post('/api/observations/:id/fix', wrap((req) => {
-    const o = get(req.params.id);
-    if (o.status !== 'new') throw new Error('只有未处理的问题可以一键修复');
-    const route = fixRoute(o);
-    if (!route) throw new Error('备注级记录不进入修复');
-    if (route.mode === 'manual') throw new Error(route.reason);
-    if (route.mode === 'diagnose') {
-      const r = observer.optimizer.runForObservation(o.id);
-      if (!r.started) throw new Error(r.reason ?? '无法启动修复');
-      return { mode: 'diagnose' };
-    }
-    const r = observer.fixOne(o.id);
-    if (!r.ok) throw new Error(r.reason ?? '无法开始');
-    return { mode: route.mode, resolved: !!r.resolved };
-  }));
-  // 一键修复开始前的确认信息
-  app.get('/api/observations-fix-plan', wrap(() => observer.planBatchFix()));
-  // 页头一键修复：未处理的可修问题逐条依次修；停止只是不再开始下一条
-  app.post('/api/observations/fix-all', wrap(() => {
-    const r = observer.startBatchFix();
-    if (!r.ok) throw new Error(r.reason ?? '无法开始一键修复');
-    return r;
-  }));
-  app.post('/api/observations/fix-all/stop', wrap(() => {
-    const r = observer.stopBatchFix();
-    if (!r.ok) throw new Error(r.reason ?? '无法停止');
-    return r;
+  const movedToOrca = (_req: Request, res: Response) => {
+    res.status(410).json({ error: '诊断和修复已交由 Orca' });
+  };
+  app.post('/api/optimize/run', movedToOrca);
+  app.post('/api/observations/:id/fix', movedToOrca);
+  app.get('/api/observations-fix-plan', movedToOrca);
+  app.post('/api/observations/fix-all', movedToOrca);
+  app.post('/api/observations/fix-all/stop', movedToOrca);
+  app.post('/api/proposals', wrap((req) => {
+    const known = new Set(observer.observations.list().filter(isActionable).map((o) => o.id));
+    const [draft] = normalizeProposals({ proposals: [req.body] }, known);
+    if (!draft) throw new Error('提案需关联待处理的工具观察，并提供符合白名单的修改');
+    return observer.proposals.add(draft);
   }));
   app.post('/api/proposals/:id/apply', wrap((req) => {
     const r = observer.startApply(req.params.id);

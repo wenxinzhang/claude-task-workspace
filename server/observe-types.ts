@@ -83,6 +83,8 @@ export interface Observation {
   owner?: string;
   /** 最后更新时间：改状态、改正文时刷新；旧记录没有时取 resolvedAt / at */
   updatedAt?: number;
+  /** 尚未交接给 Orca 的创建或复发时间。 */
+  orcaNotifyAt?: number;
 }
 
 /** 问题详情的五个章节，顺序即展示顺序。problem 与 goal 新建时必填，其余可空 */
@@ -326,6 +328,7 @@ export interface ObserverSettingsHost {
 export type ObserverSettingsPatch = Partial<Omit<ObserverSettings, 'exec'>> & { exec?: Partial<ExecConfig> };
 
 export interface ObserverStatus {
+  orcaHandoffConfigured?: boolean;
   enabled: boolean;
   autoOptimize: boolean;
   idle: boolean;

@@ -215,7 +215,6 @@ function observerSetup() {
     queue,
     deployer: { allStatus: () => ({}) },
     getSettings: () => ({ observer: { ...DEFAULT_OBSERVER_SETTINGS, enabled: true } }),
-    run,
     spawnApply: (mode, id) => spawned.push(`${mode}:${id}`),
   });
   return { root, store, project, observer, spawned };
