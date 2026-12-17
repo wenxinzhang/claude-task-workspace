@@ -356,6 +356,25 @@ describe('观察者路由', () => {
     expect((await fetch(`${ctx.base}/api/observations-fix-plan`)).status).toBe(410);
   });
 
+  it('Orca 回执只接受本机请求，回执后停止重发', async () => {
+    const ctx = apiSetup();
+    const records = ctx.observer.observations;
+    const o = records.add({ projectId: '', kind: 'manual', severity: 'warn', title: '工具问题', detail: '', context: {}, source: 'code', attribution: 'tool' });
+    expect(records.pendingOrcaNotifications().map((r) => r.id)).toEqual([o.id]);
+    const url = `${ctx.base}/api/observations/${o.id}/orca-ack`;
+    expect((await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://foreign.example' },
+      body: '{}',
+    })).status).toBe(400);
+    expect(records.pendingOrcaNotifications()).toHaveLength(1);
+    expect((await post(`${ctx.base}/api/observations/missing/orca-ack`)).status).toBe(400);
+    const acked = await post(url);
+    expect(acked.status).toBe(200);
+    expect((await acked.json()).orcaAckAt).toEqual(expect.any(Number));
+    expect(records.pendingOrcaNotifications()).toEqual([]);
+  });
+
   it('保存台账编辑，预填可编辑的 Issue 草稿，确认后只发布一次并保留问题状态', async () => {
     const createIssue = vi.fn(async () => {
       await new Promise((resolve) => setTimeout(resolve, 50));

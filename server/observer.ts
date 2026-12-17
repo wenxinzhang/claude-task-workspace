@@ -5,7 +5,7 @@ import { manifestHasAfterHash, removeBackup, resultPath, restoreBackup, runningP
 import { classifyRunEnd, isManualStop, wireCollector } from './observe-collect.ts';
 import { computeFlowMetrics, flowFindings, type FlowMetrics } from './flow-metrics.ts';
 import { ObservationStore } from './observe.ts';
-import { observerWebhook, wireOrcaObserver } from './observe-notify.ts';
+import { wireOrcaObserver } from './observe-notify.ts';
 import { canRemoveProposal, canRetryApply, DEFAULT_OBSERVER_SETTINGS, type ApplyResult, type ObserverSettings, type ObserverStatus, type ProbeRecord } from './observe-types.ts';
 import { ProposalStore } from './proposal-store.ts';
 import { UsageEventStore, type UsageEvent } from './usage-event.ts';
@@ -37,6 +37,7 @@ export interface ObserverDeps {
   queue: Queue;
   deployer: { allStatus: () => Record<string, { running: boolean }> };
   getSettings?: () => { observer?: ObserverSettings };
+  orcaWebhook?: URL;
   spawnApply?: (mode: 'apply' | 'rollback', proposalId: string) => void;
   /** SSE 广播注入（index.ts 的 broadcast）；不注入则不广播（测试用） */
   onBroadcast?: (event: string, data: unknown) => void;
@@ -156,7 +157,7 @@ export function createObserver(deps: ObserverDeps): Observer {
     return { ok: true };
   };
   wireCollector({ store, queue, observations, isEnabled });
-  const webhook = observerWebhook();
+  const webhook = deps.orcaWebhook;
   const disposeOrca = wireOrcaObserver(observations, webhook, isEnabled);
   /** 进行中的复验：taskId → 提案与复验前门禁。
    * 纯内存态：服务器重启会丢失，该次复验不写结论（方向安全，不会误判 regressed），用户可重新发起。 */

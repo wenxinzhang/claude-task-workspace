@@ -141,6 +141,8 @@ export interface Writeback {
 }
 
 export interface Task {
+  /** 已配对窗口领取的外部请求及待重发回报。 */
+  evo?: import('./galaxy-evo.ts').EvoTaskLink;
   id: string;
   projectId: string;
   title: string;
@@ -181,8 +183,19 @@ export interface Task {
   followUp?: boolean;
   /** 本任务改动了但没有提交的文件（任务异常，或没有开启自动提交）；再次执行时仍算作本任务的改动 */
   leftover?: string[];
+  /**
+   * 网关临时故障（连接中断、5xx）后的自动重试：30 分钟、1 小时、2 小时各一次，三次不行就停。
+   * retries：已经自动重试过几次；nextAt：下次重试时间；exhausted：三次用完，不再自动重试；
+   * stage：失败在哪一步（analysis 重新生成规格，run 重新执行）；follow：失败的是追加指令那一轮
+   */
+  transientRetry?: { retries: number; nextAt?: number; error: string; exhausted?: boolean; stage?: 'analysis' | 'run'; follow?: boolean };
   createdAt: number;
   updatedAt: number;
+  /**
+   * 进入「已通过」的时刻：修复日历按它归日。只在状态变成 done 时记，离开 done 时清掉；
+   * 之后其他字段更新只改 updatedAt，不改它。旧数据在加载时按门禁 → 回写 → 更新时间补一次
+   */
+  doneAt?: number;
 }
 
 export const PERMISSION_MODES = ['acceptEdits', 'auto', 'dontAsk', 'bypassPermissions'] as const;
@@ -316,6 +329,8 @@ export interface GitConfig {
 }
 
 export interface Project {
+  /** API 返回的联动状态，由本机启动配置决定。 */
+  orcaProviderLinked?: boolean;
   id: string;
   name: string;
   /** 代理执行任务的代码目录 */
@@ -416,6 +431,9 @@ export interface Preflight {
 export interface QueueStatus {
   running: boolean;
   currentId: string | null;
+  activeProvider?: Provider;
+  canTakeover?: boolean;
+  takeoverProvider?: Provider;
   todoCount: number;
   preflight?: Preflight;
   /** 正在执行的任务的实时进度 */

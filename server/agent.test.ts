@@ -71,6 +71,16 @@ describe('claudeArgs', () => {
     expect(args.slice(head.length)).toEqual(['--tools', 'Read,Grep,Glob,Skill', '--permission-mode', 'dontAsk', '--allowedTools', 'Skill(qa-test)']);
   });
 
+  it('只读阶段放行项目白名单里的 MCP 工具，其余白名单不放行', () => {
+    const exec = { ...DEFAULT_EXEC, allowedTools: 'Bash(npm *) PowerShell(node *) mcp__galaxy-brain mcp__x__y' };
+    expect(claudeArgs({ access: 'read', exec }).slice(head.length)).toEqual([
+      '--tools', 'Read,Grep,Glob', '--permission-mode', 'dontAsk', '--allowedTools', 'mcp__galaxy-brain', 'mcp__x__y',
+    ]);
+    expect(claudeArgs({ access: 'read', exec, skills: ['qa-test'] }).slice(head.length)).toEqual([
+      '--tools', 'Read,Grep,Glob,Skill', '--permission-mode', 'dontAsk', '--allowedTools', 'Skill(qa-test)', 'mcp__galaxy-brain', 'mcp__x__y',
+    ]);
+  });
+
   it('可写阶段用项目的权限设置，附加目录放在最后', () => {
     const args = claudeArgs({ access: 'write', exec: { ...DEFAULT_EXEC, allowedTools: 'Bash(npm *)', disabledSkills: '' }, addDirs: ['E:\\att'] });
     expect(args.slice(head.length)).toEqual(['--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(npm *)', '--add-dir', 'E:\\att']);

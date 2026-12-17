@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { AgentRequest, AgentResult } from './agent.ts';
 import { classifyAnalyzeError, classifyRunEnd, isManualStop, wireCollector } from './observe-collect.ts';
 import { ObservationStore } from './observe.ts';
+import { isActionable } from './observe-types.ts';
 import { Queue } from './queue.ts';
 import { Store } from './store.ts';
 import type { RunEvidence, Task } from './types.ts';
@@ -35,6 +36,21 @@ describe('classifyRunEnd', () => {
     expect(drafts[0].projectId).toBe('p1');
     expect(drafts[0].taskId).toBe('t1');
     expect(drafts[0].detail).toContain('实现失败：代理崩溃');
+  });
+
+  it('规格范围与未提交改动相交时记录开工受阻，不触发工具诊断', () => {
+    const analysis: RunEvidence = {
+      stage: 'analysis', provider: 'codex', toolCalls: 29, tools: {}, denials: [], durationMs: 150313, at: 9,
+    };
+    const error = '改动范围与执行前已有的未提交改动相交：tests/example.py。请保留现有改动。';
+    const [draft] = classifyRunEnd(task({ status: 'blocked', error, evidence: { analysis } }));
+    expect(draft).toMatchObject({
+      title: '开工前发现未提交改动与规格范围相交',
+      attribution: 'environment',
+      detail: error,
+    });
+    expect(draft.context).toEqual({});
+    expect(isActionable({ ...draft, status: 'new' })).toBe(false);
   });
 
   it('手动停止不算工具问题：直抛与包装形态都排除', () => {

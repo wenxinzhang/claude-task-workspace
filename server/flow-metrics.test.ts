@@ -141,6 +141,17 @@ describe('flowFindings', () => {
   });
 });
 
+describe('computeFlowMetrics hold 时间范围', () => {
+  it('每个 hold 原因带最早与最近一次门禁时间，体检文字写出时间', () => {
+    const g = (at: number) => ({ verdict: 'unverified' as const, reasons: [{ level: 'hold' as const, text: '改动超出了确认的范围：a.ts' }], items: [], outOfScope: ['a.ts'], changedFiles: ['a.ts'], at });
+    const m = computeFlowMetrics([task({ gate: g(NOW - 86_400_000) }), task({ gate: g(NOW) })], NOW);
+    expect(m.holdReasons).toEqual([{ reason: '改动超出了确认的范围', n: 2, firstAt: NOW - 86_400_000, lastAt: NOW }]);
+    const text = flowSection([{ name: 'p', metrics: m }]);
+    expect(text).toContain(new Date(NOW).toISOString().slice(0, 16).replace('T', ' '));
+    expect(text).toContain(new Date(NOW - 86_400_000).toISOString().slice(0, 16).replace('T', ' '));
+  });
+});
+
 describe('flowSection', () => {
   it('没有任何项目数据时返回空串', () => {
     expect(flowSection([])).toBe('');

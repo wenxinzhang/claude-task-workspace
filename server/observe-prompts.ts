@@ -184,7 +184,9 @@ export function proposalHistorySection(proposals: Proposal[], observations: Obse
     const ratio = linked.length
       ? `关联问题 ${resolved}/${linked.length} 已解决${reviewing ? `、${reviewing} 条待复核（修改已应用，等新任务验证）` : ''}`
       : '关联问题已不在台账';
-    return `- ${p.title}（组件：${p.component}）→ ${p.status}；${probe}；${ratio}`;
+    // 写出应用时间：与体检里 hold 原因的门禁时间对照，判断修复之后是否还在发生
+    const appliedAt = p.status === 'applied' && p.result?.mode === 'apply' && p.result.ok ? `（应用于 ${new Date(p.result.at).toISOString().slice(0, 16).replace('T', ' ')} UTC）` : '';
+    return `- ${p.title}（组件：${p.component}）→ ${p.status}${appliedAt}；${probe}；${ratio}`;
   });
   return `\n\n## 历史提案结局（最近 ${recent.length + removedLines.length} 条，供借鉴）\n${[...lines, ...removedLines].join('\n')}`;
 }

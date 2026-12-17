@@ -33,6 +33,17 @@ export function classifyRunEnd(t: Task): ObservationDraft[] {
     drafts.push({ ...base, kind: 'gate_unverified', severity: 'warn', title: '门禁需要人工验收', detail: reasonsText(t.gate) || t.manualChecks || '', context: { ...context, gateVerdict: 'unverified' } });
   }
   if (!drafts.length && t.status === 'blocked' && t.error && !isManualStop(t.error)) {
+    if (t.error.startsWith('改动范围与执行前已有的未提交改动相交：')) {
+      return [{
+        ...base,
+        kind: 'exec_error',
+        severity: 'warn',
+        attribution: 'environment',
+        title: '开工前发现未提交改动与规格范围相交',
+        detail: t.error,
+        context: {},
+      }];
+    }
     // 服务重启中断保留事实但降为 note：开发期重启频繁，不当头条、不计入诊断阈值
     const severity = t.error === '服务重启，执行被中断' ? 'note' : 'error';
     drafts.push({ ...base, kind: 'exec_error', severity, title: '任务执行失败', detail: t.error, context });

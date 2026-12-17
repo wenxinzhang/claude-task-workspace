@@ -48,7 +48,7 @@ afterEach(async () => {
   for (const fn of cleanups.splice(0)) fn();
 });
 
-async function setup(script: Script, opts: { repo?: boolean } = {}) {
+async function setup(script: Script, opts: { repo?: boolean; prepareProvider?: (store: Store, projectId: string) => Promise<void> } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'abu-queue-'));
   cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
   const workdir = path.join(root, 'work');
@@ -72,7 +72,7 @@ async function setup(script: Script, opts: { repo?: boolean } = {}) {
     const handler = script[req.stage] ?? (req.stage === 'preflight' ? preflightOk : undefined);
     if (!handler) throw new Error(`测试没有为 ${req.stage} 阶段提供应答`);
     return handler(req);
-  });
+  }, (id) => opts.prepareProvider?.(store, id));
   const done: string[] = [];
   queue.on('done', (id: string) => done.push(id));
 
@@ -104,6 +104,121 @@ const report = (items: [string, 'pass' | 'fail' | 'unverified', string][]): Hand
   text: '',
   structured: { items: items.map(([id, result, ev]) => ({ id, result, evidence: ev })), summary: '' },
   evidence: evidence('verify', 6),
+});
+
+describe('代理切换与接管', () => {
+  it('普通切换保留本轮代理，下轮开工前重新读取 Orca', async () => {
+    let remote: 'claude' | 'codex' = 'claude';
+    let entered!: () => void;
+    let release!: () => void;
+    const running = new Promise<void>((resolve) => { entered = resolve; });
+    const resume = new Promise<void>((resolve) => { release = resolve; });
+    const requests: [string, string][] = [];
+    const ctx = await setup({
+      preflight(req) {
+        requests.push([req.stage, req.exec.provider]);
+        return preflightOk(req);
+      },
+      async implement(req) {
+        requests.push([req.stage, req.exec.provider]);
+        if (req.exec.provider === 'claude') {
+          entered();
+          await resume;
+          expect(req.signal?.aborted).toBe(false);
+        }
+        edit(req.cwd, 'src/a.ts', req.exec.provider);
+        return { ok: true, text: '已修改 A', evidence: evidence('implement', 3) };
+      },
+      verify(req) {
+        requests.push([req.stage, req.exec.provider]);
+        return report([['A1', 'pass', 'tsc exit 0'], ['A2', 'pass', '已复验']])(req);
+      },
+    }, {
+      prepareProvider: async (store, projectId) => {
+        store.updateProject(projectId, { exec: { provider: remote } });
+      },
+    });
+    const first = ctx.addTodo();
+    const next = ctx.addTodo();
+    ctx.queue.start(ctx.project.id);
+    await running;
+    remote = 'codex';
+    release();
+    const second = await ctx.settled(next);
+    expect(ctx.store.get(first)?.status).toMatch(/done|review/);
+    expect(second.status).toMatch(/done|review/);
+    expect(requests).toEqual([
+      ['preflight', 'claude'], ['implement', 'claude'], ['verify', 'claude'],
+      ['preflight', 'codex'], ['implement', 'codex'], ['verify', 'codex'],
+    ]);
+  }, 20_000);
+
+  it.each([
+    ['implement', 'claude', 'codex'],
+    ['verify', 'codex', 'claude'],
+  ] as const)('在 %s 接管时等 %s 退出，再由 %s 使用原改动继续', async (stage, from, to) => {
+    let entered!: () => void;
+    let release!: () => void;
+    const atStage = new Promise<void>((resolve) => { entered = resolve; });
+    const finish = new Promise<void>((resolve) => { release = resolve; });
+    const requests: AgentRequest[] = [];
+    const pause = async (req: AgentRequest) => {
+      if (req.stage === stage && req.exec.provider === from) {
+        req.onLog?.('已经跑到回归用例 A');
+        entered();
+        await finish;
+        expect(req.signal?.aborted).toBe(true);
+      }
+    };
+    const userFile = 'user-notes.txt';
+    const ctx = await setup({
+      implement: async (req) => {
+        requests.push(req);
+        if (req.exec.provider === from) {
+          edit(req.cwd, 'src/a.ts', 'export const a = 101;\n');
+          edit(req.cwd, userFile, '用户原稿\n旧代理追加\n');
+        } else {
+          expect(req.resume).toBeUndefined();
+          expect(req.prompt).toContain('已经跑到回归用例 A');
+          expect(fs.readFileSync(path.join(req.cwd, 'src/a.ts'), 'utf8')).toContain('101');
+        }
+        await pause(req);
+        return { ok: true, text: '已修改 A', evidence: { ...evidence('implement', 3), provider: req.exec.provider, sessionId: 'old-session' } };
+      },
+      verify: async (req) => {
+        requests.push(req);
+        await pause(req);
+        return report([['A1', 'pass', 'tsc exit 0'], ['A2', 'pass', '复验通过']])(req);
+      },
+    });
+    const update = (provider: typeof from | typeof to) => ctx.store.updateProject(ctx.project.id, { exec: { provider, useBranch: true } });
+    update(from);
+    edit(ctx.workdir, userFile, '用户原稿\n');
+    const id = ctx.addTodo();
+    ctx.queue.runOne(id);
+    await atStage;
+    try {
+      const startedAt = ctx.queue.status(ctx.project.id).progress!.startedAt;
+      expect(() => ctx.queue.takeover(id, from, startedAt)).toThrow('相同');
+      expect(() => ctx.queue.takeover(id, to, startedAt - 1)).toThrow('轮次已变化');
+      update(to);
+      expect(requests[0].signal?.aborted).toBe(false);
+      ctx.queue.takeover(id, to, startedAt);
+      expect(() => ctx.queue.takeover(id, to, startedAt)).toThrow('接管');
+      update(from);
+      expect(requests.every((req) => req.exec.provider === from)).toBe(true);
+      expect(ctx.queue.isBusy(ctx.project.id)).toBe(true);
+    } finally {
+      release();
+    }
+    const task = await ctx.settled(id);
+    expect(requests.map((req) => [req.stage, req.exec.provider]).slice(-2)).toEqual([['implement', to], ['verify', to]]);
+    expect(task.commit?.files).toEqual(['src/a.ts']);
+    expect(task.gate?.reasons).toEqual(expect.arrayContaining([
+      expect.objectContaining({ level: 'hold', text: expect.stringContaining(userFile) }),
+    ]));
+    expect(fs.readFileSync(path.join(ctx.workdir, userFile), 'utf8')).toContain('用户原稿');
+  }, 20_000);
 });
 
 describe('Queue 执行流程', () => {
@@ -974,6 +1089,120 @@ describe('审查意见的回归：暂停持久化、停止时的改动、自动�
     await until(() => !ctx.store.get(t.id)!.analyzing && ctx.calls.filter((c) => c === 'analysis').length === 2);
     await new Promise((r) => setTimeout(r, 100));
     expect(ctx.store.get(t.id)!.status).toBe('pending_confirm');
+  }, 40_000);
+});
+
+describe('网关临时故障：30 分钟 / 1 小时 / 2 小时自动重试', () => {
+  const LOST = 'API Error: Connection lost before a response was produced. Try again.';
+
+  it('Evo 显式执行遇到网关故障时保留回报机会，不自动安排重试', async () => {
+    const ctx = await setup({
+      implement: () => ({ ok: false, text: '502 Bad Gateway', evidence: evidence('implement', 1) }),
+    });
+    ctx.store.updateProject(ctx.project.id, { exec: { autoCommit: false } });
+    const workdir = fs.realpathSync.native(ctx.workdir);
+    const id = ctx.addTodo();
+    ctx.store.update(id, { evo: { id: 'evo-20261205-04e6b667', workdir, claimed: true, pending: [] } });
+    ctx.queue.runOne(id);
+    const task = await ctx.settled(id);
+    expect(task.status).toBe('blocked');
+    expect(task.error).toContain('502 Bad Gateway');
+    expect(task.transientRetry).toBeUndefined();
+    ctx.queue.retryDue(Date.now() + 10 * 3600_000);
+    expect(ctx.calls.filter((stage) => stage === 'implement')).toHaveLength(1);
+  });
+
+  it('实现被网关掐断：判异常但不暂停队列，安排 30 分钟后重试；到点放回待修改再跑，成功后清掉重试记录', async () => {
+    let n = 0;
+    const ctx = await setup({
+      implement: (req) => {
+        if (++n === 1) return { ok: false, text: LOST, evidence: evidence('implement', 0) };
+        edit(req.cwd, 'src/a.ts', 'export const a = 7;\n');
+        return { ok: true, text: '改好了', evidence: evidence('implement', 5) };
+      },
+      verify: report([
+        ['AC1', 'pass', 'tsc 退出码 0'],
+        ['AC2', 'unverified', '需要部署后看'],
+      ]),
+    });
+    const id = ctx.addTodo();
+    ctx.queue.start(ctx.project.id);
+    let t = await ctx.settled(id);
+    expect(t.status).toBe('blocked');
+    expect(t.error).toContain('自动重试');
+    expect(t.transientRetry).toMatchObject({ retries: 0, stage: 'run' });
+    expect(t.transientRetry!.nextAt! - Date.now()).toBeGreaterThan(29 * 60_000);
+    // 网关故障不是代码目录的问题，不暂停队列
+    expect(ctx.store.getProject(ctx.project.id)!.queueHeld).toBeFalsy();
+
+    // 没到点不动
+    ctx.queue.retryDue(Date.now());
+    expect(ctx.store.get(id)!.status).toBe('blocked');
+    // 到点：放回待修改并执行
+    ctx.queue.retryDue(t.transientRetry!.nextAt! + 1);
+    t = await ctx.settled(id);
+    expect(t.status).toBe('done');
+    expect(t.transientRetry).toBeUndefined();
+    expect(t.logs.join('\n')).toContain('自动重试（第 1/3 次）');
+  }, 40_000);
+
+  it('一直断：依次排在 30 分钟、1 小时、2 小时后，三次都失败就放着不再重试', async () => {
+    const ctx = await setup({ implement: () => ({ ok: false, text: LOST, evidence: evidence('implement', 0) }) });
+    const id = ctx.addTodo();
+    ctx.queue.start(ctx.project.id);
+    let t = await ctx.settled(id);
+    const gaps: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      const before = Date.now();
+      gaps.push(Math.round((t.transientRetry!.nextAt! - before) / 60_000));
+      ctx.queue.retryDue(t.transientRetry!.nextAt! + 1);
+      t = await ctx.settled(id);
+    }
+    expect(gaps).toEqual([30, 60, 120]);
+    expect(t.status).toBe('blocked');
+    expect(t.transientRetry).toMatchObject({ retries: 3, exhausted: true });
+    expect(t.error).toContain('先放着');
+    // 用完之后再到点也不会再跑
+    ctx.queue.retryDue(Date.now() + 10 * 3600_000);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(ctx.store.get(id)!.status).toBe('blocked');
+    expect(ctx.calls.filter((s) => s === 'implement').length).toBe(4);
+  }, 60_000);
+
+  it('不是网关故障（实现失败、额度不足）：照旧判异常，不安排重试', async () => {
+    const ctx = await setup({ implement: () => ({ ok: false, text: 'API Error: 403 订阅额度不足', evidence: evidence('implement', 0) }) });
+    const id = ctx.addTodo();
+    ctx.queue.start(ctx.project.id);
+    const t = await ctx.settled(id);
+    expect(t.status).toBe('blocked');
+    expect(t.transientRetry).toBeUndefined();
+    expect(t.error).not.toContain('自动重试');
+  }, 40_000);
+
+  it('生成规格被网关掐断：安排重试，到点重新生成', async () => {
+    let n = 0;
+    const ctx = await setup({
+      analysis: () => {
+        if (++n === 1) return { ok: false, text: LOST, evidence: evidence('analysis', 0) };
+        return { ok: true, text: '', structured: { goal: 'g', rootCause: 'r', scope: ['src'], steps: ['s'], risks: [], questions: [], criteria: [{ text: '类型检查通过', method: 'auto', how: 'npx tsc -b' }] }, evidence: evidence('analysis', 3) };
+      },
+    });
+    const t0 = ctx.store.create({ projectId: ctx.project.id, title: 'a', description: '', source: 'manual' });
+    ctx.queue.analyze(t0.id);
+    const wait = async (ok: () => boolean) => {
+      const deadline = Date.now() + 10_000;
+      while (!ok()) {
+        if (Date.now() > deadline) throw new Error('等待超时');
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+    await wait(() => !ctx.store.get(t0.id)!.analyzing && !!ctx.store.get(t0.id)!.error);
+    const r = ctx.store.get(t0.id)!.transientRetry!;
+    expect(r).toMatchObject({ retries: 0, stage: 'analysis' });
+    ctx.queue.retryDue(r.nextAt! + 1);
+    await wait(() => !!ctx.store.get(t0.id)!.spec);
+    expect(ctx.store.get(t0.id)!.transientRetry).toBeUndefined();
+    expect(ctx.store.get(t0.id)!.error).toBeUndefined();
   }, 40_000);
 });
 

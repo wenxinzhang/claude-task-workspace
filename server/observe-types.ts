@@ -83,8 +83,14 @@ export interface Observation {
   owner?: string;
   /** 最后更新时间：改状态、改正文时刷新；旧记录没有时取 resolvedAt / at */
   updatedAt?: number;
-  /** 尚未交接给 Orca 的创建或复发时间。 */
+  /** 尚未交接给 Orca 的创建或复发时间：推送成功后仍保留，直到 Orca 回执。 */
   orcaNotifyAt?: number;
+  /** 最近一次 webhook 推送成功的时间。成功只说明 Orca 收下了事件，派发仍可能因额度失败 */
+  orcaSentAt?: number;
+  /** 本轮（创建或复发以来）推送成功的次数，用于退避和停发 */
+  orcaSends?: number;
+  /** Orca 诊断结束后回执的时间 */
+  orcaAckAt?: number;
 }
 
 /** 问题详情的五个章节，顺序即展示顺序。problem 与 goal 新建时必填，其余可空 */

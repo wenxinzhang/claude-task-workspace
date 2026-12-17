@@ -1,7 +1,7 @@
 import type { ObservationStore } from './observe.ts';
 
-/** 地址只由本机进程环境提供，不进入接口、台账或日志。 */
-export function observerWebhook(raw = process.env.ABU_ORCA_OBSERVER_WEBHOOK): URL | undefined {
+/** 地址由服务入口显式传入，不进入接口、台账或日志。 */
+export function observerWebhook(raw?: string): URL | undefined {
   if (!raw) return;
   try {
     const url = new URL(raw);
@@ -9,6 +9,13 @@ export function observerWebhook(raw = process.env.ABU_ORCA_OBSERVER_WEBHOOK): UR
   } catch {
     // 配置无效时仍正常采集，保留待通知记录。
   }
+}
+
+/** 服务启动时只读取一次，避免执行器和测试子进程继承通知凭据。 */
+export function takeObserverWebhook(env = process.env): URL | undefined {
+  const raw = env.ABU_ORCA_OBSERVER_WEBHOOK;
+  delete env.ABU_ORCA_OBSERVER_WEBHOOK;
+  return observerWebhook(raw);
 }
 
 export function wireOrcaObserver(
@@ -36,7 +43,8 @@ export function wireOrcaObserver(
             redirect: 'error',
           });
           await response.body?.cancel();
-          if (response.ok && !disposed) observations.confirmOrcaNotification(record.id, record.orcaNotifyAt!);
+          // 只记推送成功；交接完成以 Orca 回执为准，超时没回执由 pendingOrcaNotifications 安排重发
+          if (response.ok && !disposed) observations.markOrcaSent(record.id, record.orcaNotifyAt!);
         } catch {
           // 网络失败不打断采集，下轮重试同一编号。
         }

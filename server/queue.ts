@@ -6,16 +6,18 @@ import { evidenceLine, runAgent, type AgentRequest, type AgentResult } from './a
 import type { AttachmentCache, LocalAttachment } from './attachments.ts';
 import { followUpPrompt, notesSection } from './followup.ts';
 import { evaluateGate, FALLBACK_CRITERIA, gateError, manualChecksText, normalizeReport, sessionProblem, shouldRetryNoAction, VERIFY_SCHEMA, type GateInput } from './gate.ts';
+import { assertEvoProject } from './galaxy-evo.ts';
 import { commitMessage, commitTaskChanges, git, skippedDiff, snapshot, taskChanges, taskDiff, type GitSnapshot, type TaskChanges } from './git.ts';
 import { ensureMemoryDir } from './memory.ts';
 import { runPreflight } from './preflight.ts';
 import { analysisPrompt, CONTINUE_NOTE, historySection, implementPrompt, memorySection, NO_ACTION_RETRY_NOTE, relatedHistory, scratchSection, skillSection, verifyPrompt, verifySection } from './prompts.ts';
 import { openQuestions } from './shared.ts';
-import { runShell } from './shell.ts';
+import { ProcessTerminationError, runShell } from './shell.ts';
 import { splitSkills, stageSkills } from './skills.ts';
 import { normalizeSpec, outOfScope, renderSpec, SPEC_SCHEMA, specHash } from './spec.ts';
 import type { Store } from './store.ts';
-import { defaultEnv, type ExecConfig, type GateResult, type Preflight, type Project, type QueueStatus, type RunEvidence, type RunProgress, type Stage, type Task } from './types.ts';
+import { isTransientError, planRetry, retryNote } from './transient-retry.ts';
+import { defaultEnv, type ExecConfig, type GateResult, type Preflight, type Project, type Provider, type QueueStatus, type RunEvidence, type RunProgress, type Stage, type Task } from './types.ts';
 
 export type { QueueStatus };
 
@@ -36,13 +38,31 @@ function assertWorkdir(dir: string) {
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error(`代码目录不存在：${dir}`);
 }
 
+function assertTaskWorkdir(project: Project, task: Task) {
+  if (!task.evo) return;
+  if (!task.evo.claimed) throw new Error('Evo 请求尚未成功领取');
+  assertEvoProject(project, task.evo.workdir);
+}
+
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
+
+interface Takeover {
+  taskId: string;
+  provider: Provider;
+  workdir: string;
+  baseline?: GitSnapshot;
+}
 
 interface Runner {
   running: boolean;
   currentId: string | null;
   abort: AbortController | null;
+  activeProvider?: Provider;
+  activeWorkdir?: string;
+  acceptsTakeover?: boolean;
+  takeover?: Takeover;
+  providerPreparation?: { taskId: string; done: boolean };
   preflight?: Preflight;
   /** 自检对应的配置；代码目录或执行设置变了就重新自检 */
   preflightKey?: string;
@@ -74,6 +94,7 @@ export class Queue extends EventEmitter {
     private attachments?: AttachmentCache,
     /** 运行一次代理会话；测试时替换 */
     private run: (req: AgentRequest) => Promise<AgentResult> = runAgent,
+    private prepareProvider?: (projectId: string) => Promise<void> | undefined,
   ) {
     super();
   }
@@ -117,6 +138,9 @@ export class Queue extends EventEmitter {
     return {
       running: r.running,
       currentId: r.currentId,
+      activeProvider: r.activeProvider,
+      canTakeover: r.acceptsTakeover && !r.abort?.signal.aborted,
+      takeoverProvider: r.takeover?.provider,
       todoCount: this.store.list(projectId).filter((t) => t.status === 'todo').length,
       preflight: r.preflight,
       progress: r.progress,
@@ -133,7 +157,8 @@ export class Queue extends EventEmitter {
   }
 
   isBusy(projectId: string): boolean {
-    return Boolean(this.runners.get(projectId)?.currentId);
+    const runner = this.runners.get(projectId);
+    return Boolean(runner?.currentId || runner?.takeover);
   }
 
   /** 启动队列：先用当前配置做一次开工前自检，通过后才开始取任务 */
@@ -180,6 +205,7 @@ export class Queue extends EventEmitter {
     if (task.status !== 'todo') throw new Error('只有待修改中的任务可以单独执行');
     const r = this.runner(task.projectId);
     if (r.currentId) throw new Error('该项目有任务正在执行，请等它结束或先停止当前任务');
+    if (r.takeover && r.takeover.taskId !== taskId) throw new Error('该项目有任务等待接管');
     r.once = taskId;
     // 上次自检没过：再检一次
     if (r.preflight?.state === 'failed') {
@@ -198,6 +224,52 @@ export class Queue extends EventEmitter {
     if (this.runner(task.projectId).currentId) throw new Error('该项目有任务正在执行，请等它结束或先停止当前任务');
     this.store.setStatus(taskId, 'todo', { notes: [...(task.notes ?? []), text], followUp: true, order: Date.now(), error: undefined, manualChecks: undefined });
     this.runOne(taskId);
+  }
+
+  /**
+   * 到点的网关临时故障重试：生成规格失败的重新生成；执行失败的放回待修改，按原来的方式（追加指令或整轮）再跑。
+   * 每次只放一个执行类任务（同项目一次只跑一个）；项目有任务在跑、或被暂停时，等下一次检查。
+   */
+  retryDue(now = Date.now()) {
+    for (const t of this.store.list()) {
+      if (t.evo) continue;
+      const r = t.transientRetry;
+      if (!r || r.exhausted || !r.nextAt || r.nextAt > now) continue;
+      const next = { ...r, retries: r.retries + 1, nextAt: undefined };
+      const log = (line: string) => this.store.appendLog(t.id, line);
+      if (r.stage === 'analysis') {
+        if (t.status !== 'pending_confirm' || t.analyzing) continue;
+        log(`网关临时故障后的自动重试（第 ${next.retries}/3 次）：重新生成规格`);
+        this.store.update(t.id, { transientRetry: next, error: undefined });
+        this.analyze(t.id);
+        continue;
+      }
+      if (t.status !== 'blocked') continue;
+      const runner = this.runner(t.projectId);
+      const project = this.store.getProject(t.projectId);
+      if (!project || runner.currentId || runner.once || project.queueHeld) continue;
+      log(`网关临时故障后的自动重试（第 ${next.retries}/3 次）：${r.follow ? '接着上一轮的追加指令' : '重新执行'}`);
+      this.store.setStatus(t.id, 'todo', { transientRetry: next, error: undefined, followUp: r.follow || undefined, order: Date.now() });
+      this.runOne(t.id);
+    }
+  }
+
+  takeover(taskId: string, provider: Provider, startedAt: number) {
+    const task = this.store.get(taskId);
+    if (!task) throw new Error('任务不存在');
+    const r = this.runner(task.projectId);
+    if (r.takeover) throw new Error('该项目已有任务正在接管');
+    if (r.currentId !== taskId || !r.abort || r.abort.signal.aborted || !r.acceptsTakeover) {
+      throw new Error('仅可接管正在实现或验证的任务');
+    }
+    if (startedAt !== r.progress?.startedAt) throw new Error('执行轮次已变化，请刷新后再点接管');
+    if (!r.activeProvider || r.activeProvider === provider) throw new Error('所选代理与当前代理相同');
+    const workdir = this.store.getProject(task.projectId)?.workdir;
+    if (!workdir || workdir !== r.activeWorkdir) throw new Error('项目代码目录已变化，请先核对原工作区');
+    r.takeover = { taskId, provider, workdir };
+    this.store.appendLog(taskId, `已请求由 ${PROVIDER_LABEL[provider]} 接管，正在等待旧轮退出`);
+    r.abort.abort();
+    this.emit('status');
   }
 
   stopCurrent(projectId: string) {
@@ -247,9 +319,31 @@ export class Queue extends EventEmitter {
         // 部署智能体等外部占用期间不取任务：两个写权限智能体不能同时改同一个代码目录
         if (this.blocker?.(projectId)) continue;
         const next = this.pick(projectId, r);
-        if (!next || !this.ready(projectId, r)) continue;
+        if (!next) {
+          r.providerPreparation = undefined;
+          continue;
+        }
+        const handoff = r.takeover?.taskId === next.id ? r.takeover : undefined;
+        if (next.evo) {
+          try {
+            const project = this.projectForRound(projectId, handoff);
+            if (!project) throw new Error('Evo 项目不存在');
+            assertTaskWorkdir(project, next);
+          } catch (error) {
+            r.once = undefined;
+            r.providerPreparation = undefined;
+            if (handoff) r.takeover = undefined;
+            this.store.setStatus(next.id, 'blocked', { error: message(error) });
+            this.emit('status');
+            continue;
+          }
+        }
+        if (!handoff && !this.providerReady(r, next)) continue;
+        if (!this.ready(projectId, r, handoff)) continue;
         if (r.once === next.id) r.once = undefined;
-        void this.process(r, next);
+        r.providerPreparation = undefined;
+        if (handoff) r.takeover = undefined;
+        void this.process(r, next, handoff);
       }
     });
   }
@@ -260,6 +354,7 @@ export class Queue extends EventEmitter {
       const t = this.store.get(r.once);
       if (t?.status === 'todo') return t;
       // 任务已被退回或删除
+      if (r.takeover?.taskId === r.once) r.takeover = undefined;
       r.once = undefined;
     }
     if (!r.running) return undefined;
@@ -273,9 +368,23 @@ export class Queue extends EventEmitter {
     return next;
   }
 
+  private providerReady(r: Runner, task: Task): boolean {
+    if (r.providerPreparation?.taskId === task.id) return r.providerPreparation.done;
+    const pending = this.prepareProvider?.(task.projectId);
+    if (!pending) return true;
+    const check = { taskId: task.id, done: false };
+    r.providerPreparation = check;
+    void pending.catch((e) => this.store.appendLog(task.id, `Orca 代理同步失败，本轮使用看板已保存的代理：${message(e)}`))
+      .finally(() => {
+        check.done = true;
+        this.tick();
+      });
+    return false;
+  }
+
   /** 自检是否已用当前配置通过；没做过或配置变了就发起一次 */
-  private ready(projectId: string, r: Runner): boolean {
-    const project = this.store.getProject(projectId);
+  private ready(projectId: string, r: Runner, handoff?: Takeover): boolean {
+    const project = this.projectForRound(projectId, handoff);
     if (!project) return false;
     const key = preflightKey(project);
     if (r.preflightKey === key && r.preflight) return r.preflight.state === 'ok';
@@ -288,12 +397,26 @@ export class Queue extends EventEmitter {
       .then((result) => {
         // 自检期间项目被删除或配置又变了：结果作废
         if (this.runners.get(projectId) !== r || r.preflightKey !== key) return;
+        const current = this.projectForRound(projectId, handoff);
+        if (!current || preflightKey(current) !== key || (handoff && r.takeover !== handoff)) {
+          r.preflight = undefined;
+          r.preflightKey = undefined;
+          this.tick();
+          return;
+        }
         r.preflight = result;
         // 自检没过就停下队列，避免整批任务空跑
         if (result.state === 'failed') {
           r.running = false;
           r.autoPause = false;
           r.once = undefined;
+          r.providerPreparation = undefined;
+          if (handoff && r.takeover === handoff) {
+            r.takeover = undefined;
+            const error = '接管代理自检未通过：' + result.problems.join('；');
+            this.store.setStatus(handoff.taskId, 'blocked', { error });
+            this.holdForLeftover(r, projectId, this.store.get(handoff.taskId)?.leftover, (line) => this.store.appendLog(handoff.taskId, line));
+          }
         }
         this.emit('status');
         this.tick();
@@ -317,7 +440,12 @@ export class Queue extends EventEmitter {
     this.store.update(id, { evidence: { ...this.store.get(id)?.evidence, [stage]: evidence } });
   }
 
-  private async process(runner: Runner, task: Task) {
+  private projectForRound(projectId: string, handoff?: Takeover): Project | undefined {
+    const project = this.store.getProject(projectId);
+    return project && handoff ? { ...project, workdir: handoff.workdir, exec: { ...project.exec, provider: handoff.provider } } : project;
+  }
+
+  private async process(runner: Runner, task: Task, handoff?: Takeover) {
     const id = task.id;
     runner.currentId = id;
     runner.abort = new AbortController();
@@ -327,13 +455,15 @@ export class Queue extends EventEmitter {
       if (signal.aborted) throw new Error('已手动停止');
     };
     // 本任务上一轮改动了但没提交的文件，和这一轮实现阶段改动的文件
-    let leftover: string[] = [];
+    const leftover = task.leftover ?? [];
     let changed: string[] | undefined;
+    let baseline: GitSnapshot | undefined;
     const startedAt = Date.now();
     let cost = 0;
     // 仓库外的临时目录：代理的自检脚本写这里，任务结束后清掉
     let scratch = '';
     const enter = (stage: Stage) => {
+      runner.acceptsTakeover = true;
       runner.progress = { stage, startedAt, stageStartedAt: Date.now(), toolCalls: 0, lastStep: '', lastAt: Date.now(), costUsd: cost };
       this.emit('status');
     };
@@ -345,16 +475,21 @@ export class Queue extends EventEmitter {
     this.emit('status');
 
     try {
-      const project = this.store.getProject(task.projectId);
+      const project = this.projectForRound(task.projectId, handoff);
       if (!project) throw new Error('任务所属项目不存在');
       const { exec, workdir } = project;
+      runner.activeProvider = exec.provider;
+      runner.activeWorkdir = workdir;
+      if (handoff && this.store.getProject(task.projectId)?.workdir !== workdir) {
+        throw new Error('项目代码目录已变化，接管已停止，请先核对原工作区');
+      }
+      assertTaskWorkdir(project, task);
       assertWorkdir(workdir);
       // 追加指令的一轮：接着上一轮的会话和改动继续，而不是从头实现。这几项要在状态重置前取出
       const notes = task.notes ?? [];
       const follow = !!task.followUp && notes.length > 0;
       const priorSummary = task.summary;
-      const priorSession = task.evidence?.implement?.sessionId;
-      leftover = task.leftover ?? [];
+      const priorImplementation = task.evidence?.implement;
       this.store.setStatus(id, 'in_progress', {
         followUp: undefined,
         leftover: undefined,
@@ -371,7 +506,7 @@ export class Queue extends EventEmitter {
       if (follow) log('追加指令：' + notes[notes.length - 1]);
       log(`代理：${PROVIDER_LABEL[exec.provider]}${task.confirmed?.specHash ? `，按已确认的规格 ${task.confirmed.specHash} 执行` : ''}`);
 
-      if (exec.useBranch) {
+      if (exec.useBranch && !handoff) {
         const branch = `claude-task/${id.slice(0, 8)}`;
         await git(['checkout', '-b', branch], workdir);
         log(`已切换到新分支 ${branch}`);
@@ -380,7 +515,15 @@ export class Queue extends EventEmitter {
       // 记录执行前的工作区：门禁据此核对本任务的改动，提交时只带上本任务改的文件
       const snap = await snapshot(workdir);
       // 本任务上一轮留下、还没提交的改动仍算作本任务的改动，不当成「执行前已有的改动」
-      if (snap) for (const file of leftover) snap.dirty.delete(file);
+      if (handoff?.baseline && handoff.baseline.root !== snap?.root) {
+        throw new Error('原 Git 工作区已变化，无法安全接管');
+      }
+      if (snap) {
+        for (const file of leftover) snap.dirty.delete(file);
+        // 原本就含用户改动的文件沿用旧基线，验证阶段额外生成的文件继续按现有改动处理。
+        for (const [file, state] of handoff?.baseline?.dirty ?? []) snap.dirty.set(file, state);
+        baseline = snap;
+      }
       if (!snap) log('代码目录不是 git 仓库：无法核对本任务的改动，也不会自动提交');
       else if (snap.dirty.size) log(`执行前已有 ${snap.dirty.size} 个未提交的改动，这些文件不会算作本任务的改动`);
       // 确认范围与执行前已脏的文件相交：改到它们必然被门禁 hold 转人工。在实现开始前停下，不白跑一轮实现+验证
@@ -424,7 +567,7 @@ export class Queue extends EventEmitter {
         timeoutMs: exec.timeoutMinutes * 60_000,
       });
       // 只有 Claude Code 能接续会话：代理还记得任务和自己的改动，只需要给最新的指令
-      const resume = follow && exec.provider === 'claude' ? priorSession : undefined;
+      const resume = follow && !handoff && exec.provider === 'claude' && priorImplementation?.provider === exec.provider ? priorImplementation.sessionId : undefined;
       // 自动多跑的轮次的事实：随最终一轮的证据落盘，体检据此按路径统计重跑次数与花费
       const reruns: NonNullable<RunEvidence['reruns']> = [];
       let impl = resume
@@ -493,6 +636,7 @@ export class Queue extends EventEmitter {
       }
       if (diff !== undefined) this.store.saveDiff(id, diff);
 
+      stopIfAborted();
       // ---------- 验证 ----------
       this.store.setStatus(id, 'testing');
       enter('verify');
@@ -553,13 +697,25 @@ export class Queue extends EventEmitter {
         }
       }
 
+      stopIfAborted();
+      runner.acceptsTakeover = false;
+      this.emit('status');
       // ---------- 门禁 ----------
       const gate = evaluateGate(input);
       this.store.update(id, { gate });
       this.logGate(gate, log);
 
       if (gate.verdict === 'fail') {
-        this.store.setStatus(id, 'blocked', { error: gateError(gate), leftover: changed });
+        const err = gateError(gate);
+        // 门禁不过只是因为验证会话被网关掐断（实现本身没问题）：按临时故障安排重试，改动留给重试那一轮
+        const verifyCut = !!input.verify && !input.verify.ok && isTransientError(input.verify.error) && !gate.reasons.some((r) => r.level === 'fail' && !/验证会话失败/.test(r.text));
+        if (verifyCut && !task.evo) {
+          const plan = planRetry(task.transientRetry, err, Date.now(), { stage: 'run', follow: undefined });
+          this.store.setStatus(id, 'blocked', { error: `${err}${retryNote(plan)}`, leftover: changed, transientRetry: plan });
+          log(retryNote(plan));
+          return;
+        }
+        this.store.setStatus(id, 'blocked', { error: err, leftover: changed, transientRetry: undefined });
         this.holdForLeftover(runner, task.projectId, changed, log);
         return;
       }
@@ -571,12 +727,12 @@ export class Queue extends EventEmitter {
       const leftAll = [...new Set([...uncommitted, ...(implChanges?.skipped ?? [])])];
       const left = leftAll.length ? leftAll : undefined;
       if (gate.verdict === 'unverified' && !exec.skipReview) {
-        this.store.setStatus(id, 'review', { error: commitError, manualChecks: manualChecksText(gate) || '详见门禁结论', leftover: left });
+        this.store.setStatus(id, 'review', { error: commitError, manualChecks: manualChecksText(gate) || '详见门禁结论', leftover: left, transientRetry: undefined });
       } else {
         // 项目开了「待人工确认也直接通过」：不拦，但把原本要人工确认的事项照旧记在任务上
         if (gate.verdict === 'unverified') log('门禁结论为待人工确认；项目设置为不进入待验证，按「门禁通过后」的设置流转');
         // 门禁通过但还有人工验收项：清单留在任务上，部署后核对，不阻断流转
-        this.store.setStatus(id, exec.passTarget, { error: commitError, manualChecks: manualChecksText(gate) || undefined, leftover: left });
+        this.store.setStatus(id, exec.passTarget, { error: commitError, manualChecks: manualChecksText(gate) || undefined, leftover: left, transientRetry: undefined });
         if (exec.passTarget === 'done') this.emit('done', id);
       }
       // 没提交成功的改动同样会被后续任务当成「执行前已有的改动」：与失败路径一致，先暂停让使用者处理
@@ -584,21 +740,54 @@ export class Queue extends EventEmitter {
     } catch (e) {
       const msg = message(e);
       log(`错误：${msg}`);
-      this.store.setStatus(id, 'blocked', { error: msg, leftover: changed ?? (leftover.length ? leftover : undefined) });
+      if (e instanceof ProcessTerminationError) {
+        runner.takeover = undefined;
+        runner.running = false;
+        runner.autoPause = false;
+        this.setHeld(task.projectId, true);
+      }
+      const left = changed ?? (leftover.length ? leftover : undefined);
+      // 网关临时故障：不暂停队列（不是代码目录的问题，别的任务照常跑），按 30 分钟 / 1 小时 / 2 小时安排重试
+      if (!task.evo && !signal.aborted && isTransientError(msg)) {
+        const plan = planRetry(task.transientRetry, msg, Date.now(), { stage: 'run', follow: !!task.followUp && (task.notes?.length ?? 0) > 0 });
+        this.store.setStatus(id, 'blocked', { error: `${msg}${retryNote(plan)}`, leftover: left, transientRetry: plan });
+        log(retryNote(plan));
+        return;
+      }
+      this.store.setStatus(id, 'blocked', { error: msg, leftover: left, transientRetry: undefined });
       // 手动停止不暂停：使用者在场，自行决定是否继续；失败留下的改动要先处理再跑后续任务
-      if (!signal.aborted) this.holdForLeftover(runner, task.projectId, changed ?? (leftover.length ? leftover : undefined), log);
+      if (!signal.aborted) this.holdForLeftover(runner, task.projectId, left, log);
     } finally {
       try {
         if (scratch) fs.rmSync(scratch, { recursive: true, force: true });
       } catch {
         // 代理残留文件句柄（Windows EBUSY）时删不掉，留给系统临时目录清理
       }
+      const stopped = this.store.get(id);
+      const requested = runner.takeover;
       runner.currentId = null;
       runner.abort = null;
+      runner.activeProvider = undefined;
+      runner.activeWorkdir = undefined;
+      runner.acceptsTakeover = false;
       runner.progress = undefined;
+      // 先保存旧轮的独立执行记录，再排同一任务的接管轮。
+      const handingOff = requested?.taskId === id && stopped?.status === 'blocked';
+      this.emit('run-end', id, handingOff);
+      if (handingOff) {
+        requested.baseline = baseline;
+        const recent = stopped.logs.slice(-20).map((line) => clip(line, 300)).join('\n');
+        const note = [
+          `用户已要求用 ${PROVIDER_LABEL[requested.provider]} 接管。继续当前工作区中的改动，先核对差异和已完成的步骤，再补齐遗漏并重新运行验收。`,
+          stopped.leftover?.length ? `本任务已记录的改动文件：${clip(stopped.leftover.join('、'), 800)}。` : '',
+          stopped.summary ? `上一轮实现摘要：${clip(stopped.summary, 800)}` : '',
+          `以下是上一轮的执行记录，仅作参考：\n${clip(recent, 1500)}`,
+        ].filter(Boolean).join('\n');
+        this.followUp(id, note);
+      } else if (requested?.taskId === id) {
+        runner.takeover = undefined;
+      }
       this.emit('status');
-      // 一轮执行结束（无论成败）：上层据此落一条 AI 修复执行记录
-      this.emit('run-end', id);
       this.tick();
     }
   }
@@ -697,9 +886,15 @@ export class Queue extends EventEmitter {
     // 理解阶段的临时目录：只用来放 skill 库的副本
     let skillTmp = '';
     try {
+      try {
+        await this.prepareProvider?.(task.projectId);
+      } catch (e) {
+        log(`Orca 代理同步失败，本轮使用看板已保存的代理：${message(e)}`);
+      }
       const project = this.store.getProject(task.projectId);
       if (!project) throw new Error('任务所属项目不存在');
       const { exec, workdir } = project;
+      assertTaskWorkdir(project, task);
       assertWorkdir(workdir);
       log('===== 生成任务规格 =====');
       const hadSpec = !!task.spec || !!task.confirmed;
@@ -742,7 +937,7 @@ export class Queue extends EventEmitter {
         spec.risks = [...spec.risks, `代理给了 ${given} 条验收项，超出上限的 ${dropped.length} 条没有保留：${dropped.map((t) => clip(t, 40)).join('；')}`];
       }
       // 成功后清掉之前失败留下的错误信息
-      this.store.update(id, { spec, analysis: renderSpec(spec), analyzing: false, error: undefined });
+      this.store.update(id, { spec, analysis: renderSpec(spec), analyzing: false, error: undefined, transientRetry: undefined });
       // 自动确认：没有待回答的问题就直接进入待修改
       // 只对第一次生成的规格自动确认：被退回后重新生成的，由人看过再确认
       if (exec.autoConfirm && !hadSpec && !openQuestions(spec).length && this.store.get(id)?.status === 'pending_confirm') {
@@ -752,7 +947,13 @@ export class Queue extends EventEmitter {
     } catch (e) {
       const msg = message(e);
       log(`生成规格失败：${msg}`);
-      this.store.update(id, { analyzing: false, error: `生成规格失败：${msg}` });
+      if (!task.evo && isTransientError(msg)) {
+        const plan = planRetry(this.store.get(id)?.transientRetry, msg, Date.now(), { stage: 'analysis', follow: undefined });
+        this.store.update(id, { analyzing: false, error: `生成规格失败：${msg}${retryNote(plan)}`, transientRetry: plan });
+        log(retryNote(plan));
+      } else {
+        this.store.update(id, { analyzing: false, error: `生成规格失败：${msg}`, transientRetry: undefined });
+      }
     } finally {
       try {
         if (skillTmp) fs.rmSync(skillTmp, { recursive: true, force: true });

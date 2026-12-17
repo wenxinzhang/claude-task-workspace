@@ -23,6 +23,13 @@ import { normalizeObserver, type ObserverSettingsPatch } from './observe-types.t
 
 const MAX_LOG_LINES = 2000;
 
+/** 已排除的飞书记录：导入去重按记录 ID 或标题，排除也按这两项认 */
+export interface ExcludedRecord {
+  recordId: string;
+  title: string;
+  at: number;
+}
+
 export interface FeishuCreds {
   appId: string;
   appSecret: string;
@@ -54,11 +61,16 @@ export class Store extends EventEmitter {
   private projects: Project[] = [];
   private settings: Settings = structuredClone(DEFAULT_SETTINGS);
   private saveTimer: NodeJS.Timeout | null = null;
+  /** 收件箱里甄别删掉的飞书记录（按项目）：只删本地，以后同步都跳过，飞书表格不动 */
+  private excluded: Record<string, ExcludedRecord[]> = {};
 
   constructor(private dir: string) {
     super();
     fs.mkdirSync(dir, { recursive: true });
+    this.excluded = normalizeExcluded(readJson<unknown>(this.file('excluded'), {}));
     this.tasks = readJson<Task[]>(this.file('tasks'), []);
+    // 旧数据没有 doneAt：按当时的门禁 / 回写 / 更新时间补一次，之后随下一次写盘落地，不再跟着 updatedAt 变
+    for (const t of this.tasks) if (t.status === 'done' && !t.doneAt) t.doneAt = legacyDoneAt(t);
     const saved = readJson<any>(this.file('settings'), {});
     this.settings = {
       feishu: { appId: saved.feishu?.appId ?? '', appSecret: saved.feishu?.appSecret ?? '' },
@@ -148,8 +160,9 @@ export class Store extends EventEmitter {
   }
 
   updateProject(id: string, patch: ProjectPatch): Project | undefined {
-    const p = this.projects.find((x) => x.id === id);
-    if (!p) return undefined;
+    const index = this.projects.findIndex((x) => x.id === id);
+    if (index < 0) return undefined;
+    const p = structuredClone(this.projects[index]);
     if (patch.name !== undefined) p.name = patch.name;
     if (patch.workdir !== undefined) p.workdir = patch.workdir;
     p.feishu = { ...p.feishu, ...patch.feishu };
@@ -158,7 +171,11 @@ export class Store extends EventEmitter {
     p.git = { ...p.git, ...patch.git };
     if (patch.archived !== undefined) p.archived = patch.archived;
     if (patch.queueHeld !== undefined) p.queueHeld = patch.queueHeld;
-    this.projectsChanged();
+    const updated = [...this.projects];
+    updated[index] = p;
+    writeJson(this.file('projects'), updated);
+    this.projects = updated;
+    this.emit('projects');
     return structuredClone(p);
   }
 
@@ -166,6 +183,10 @@ export class Store extends EventEmitter {
   removeProject(id: string) {
     this.projects = this.projects.filter((p) => p.id !== id);
     this.tasks = this.tasks.filter((t) => t.projectId !== id);
+    if (this.excluded[id]) {
+      delete this.excluded[id];
+      writeJson(this.file('excluded'), this.excluded);
+    }
     this.projectsChanged();
     this.changed();
   }
@@ -197,6 +218,8 @@ export class Store extends EventEmitter {
       createdAt: now,
       updatedAt: now,
     };
+    // 与 update 同一规则：只有已通过的任务带 doneAt
+    task.doneAt = task.status === 'done' ? task.doneAt || now : undefined;
     this.tasks.push(task);
     this.changed();
     return task;
@@ -205,7 +228,14 @@ export class Store extends EventEmitter {
   update(id: string, patch: Partial<Task>): Task | undefined {
     const task = this.get(id);
     if (!task) return undefined;
-    Object.assign(task, patch, { id: task.id, updatedAt: Date.now() });
+    // doneAt 由状态派生，不接受调用方直接写：进入「已通过」记当下，留在 done 不变，离开 done 清掉。
+    // 放在 update 里而不是 setStatus 里，直接 update({ status }) 的调用方也不会让修复日历归日失真
+    const rest = { ...patch };
+    delete rest.doneAt;
+    const now = Date.now();
+    const next = rest.status ?? task.status;
+    const doneAt = next !== 'done' ? undefined : task.status === 'done' && task.doneAt ? task.doneAt : now;
+    Object.assign(task, rest, { id: task.id, updatedAt: now, doneAt });
     this.changed();
     return task;
   }
@@ -243,6 +273,34 @@ export class Store extends EventEmitter {
     if (this.tasks.length !== before) this.changed();
   }
 
+  /**
+   * 收件箱的甄别删除：删掉本地任务；来自飞书的再记下这条记录，之后同步不再导入。
+   * 飞书表格不动。排除名单立即写盘：删完马上同步也不会被导回来
+   */
+  removeAndExclude(id: string) {
+    const t = this.get(id);
+    if (!t) return;
+    const recordId = t.sourceId ?? '';
+    const title = t.title.trim();
+    // 没有记录 ID 的旧飞书任务也要记：导入去重对它只能按标题，不记的话下次同步又导回来
+    if (t.source === 'feishu' && (recordId || title)) {
+      const list = (this.excluded[t.projectId] ??= []);
+      // 有记录 ID 时按 ID 判重：同名的另一条记录也要记下它的 ID，否则飞书改了标题它就会被导回来
+      const known = recordId ? list.some((e) => e.recordId === recordId) : list.some((e) => e.title === title);
+      if (!known) {
+        list.push({ recordId, title, at: Date.now() });
+        writeJson(this.file('excluded'), this.excluded);
+      }
+    }
+    this.remove(id);
+  }
+
+  /** 这条飞书记录是否已被甄别删除：记录 ID 相同或标题相同都算（与导入去重一致） */
+  isExcluded(projectId: string, recordId: string, title: string): boolean {
+    const t = title.trim();
+    return (this.excluded[projectId] ?? []).some((e) => (recordId && e.recordId === recordId) || (t && e.title === t));
+  }
+
   appendLog(id: string, line: string) {
     const task = this.get(id);
     if (!task) return;
@@ -255,7 +313,7 @@ export class Store extends EventEmitter {
 
   /** 项目的下一个待执行任务：todo 中 order 最小的 */
   nextTodo(projectId: string): Task | undefined {
-    return this.tasks.filter((t) => t.projectId === projectId && t.status === 'todo').sort((a, b) => a.order - b.order)[0];
+    return this.tasks.filter((t) => t.projectId === projectId && t.status === 'todo' && !t.evo).sort((a, b) => a.order - b.order)[0];
   }
 
   /** 服务重启时，未完成的执行视为中断 */
@@ -286,6 +344,30 @@ export class Store extends EventEmitter {
   flush() {
     writeJson(this.file('tasks'), this.tasks);
   }
+}
+
+/** 排除名单文件被手改坏时只保留认得出的条目：不让一处坏数据把整个导入弄失败 */
+function normalizeExcluded(raw: unknown): Record<string, ExcludedRecord[]> {
+  const out: Record<string, ExcludedRecord[]> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [pid, list] of Object.entries(raw as Record<string, unknown>)) {
+    if (!Array.isArray(list)) continue;
+    const ok = list.filter(
+      (e): e is ExcludedRecord => !!e && typeof e === 'object' && typeof e.recordId === 'string' && typeof e.title === 'string',
+    );
+    if (ok.length) out[pid] = ok.map((e) => ({ recordId: e.recordId, title: e.title, at: typeof e.at === 'number' ? e.at : 0 }));
+  }
+  return out;
+}
+
+/**
+ * 没有 doneAt 的旧任务推算完成时刻：门禁结论 → 飞书回写 → 最后更新时间。
+ * 人工处理完成的跳过门禁时间：它的门禁可能是更早那次没通过的结论。
+ * 与 client/src/calendar-stats.ts 的 fixedAt 回退顺序保持一致
+ */
+export function legacyDoneAt(t: Task): number {
+  if (!t.resolvedManually && t.gate?.at) return t.gate.at;
+  return t.writeback?.at || t.updatedAt;
 }
 
 /** 补全缺失字段，兼容旧数据与部分输入 */

@@ -23,7 +23,7 @@ export interface FlowMetrics {
   /** 门禁结论分布：只数有门禁结论的任务 */
   outcomes: { gated: number; pass: number; unverified: number; fail: number };
   /** 转人工的原因分布：按每个任务最近一次门禁里的 hold 理由归并，按任务计数，数量多的在前 */
-  holdReasons: { reason: string; n: number }[];
+  holdReasons: { reason: string; n: number; firstAt: number; lastAt: number }[];
   /** 未完成状态的积压：数量与最久停留时长（按 updatedAt 算） */
   backlog: { status: TaskStatus; n: number; oldestMs: number }[];
   /** 停在待确认且生成规格失败的任务：按失败原因归并，数量多的在前 */
@@ -88,7 +88,8 @@ export function computeFlowMetrics(tasks: Task[], now: number): FlowMetrics {
     outcomes[t.gate.verdict]++;
   }
   // 转人工的原因：hold 理由尾巴带着文件名/验收项编号，归并时去掉；条数归一成 N；同一任务同一原因只计一次
-  const holdCounts = new Map<string, number>();
+  // 同时记下该原因出现过的最早与最近一次门禁时间：与提案应用时间对照，才分得清 hold 发生在修复之前还是之后
+  const holdCounts = new Map<string, { n: number; firstAt: number; lastAt: number }>();
   for (const t of tasks) {
     const seen = new Set<string>();
     for (const r of t.gate?.reasons ?? []) {
@@ -96,10 +97,12 @@ export function computeFlowMetrics(tasks: Task[], now: number): FlowMetrics {
       const reason = r.text.split('：')[0].replace(/^\d+/, 'N');
       if (seen.has(reason)) continue;
       seen.add(reason);
-      holdCounts.set(reason, (holdCounts.get(reason) ?? 0) + 1);
+      const at = t.gate!.at;
+      const prev = holdCounts.get(reason);
+      holdCounts.set(reason, prev ? { n: prev.n + 1, firstAt: Math.min(prev.firstAt, at), lastAt: Math.max(prev.lastAt, at) } : { n: 1, firstAt: at, lastAt: at });
     }
   }
-  const holdReasons = [...holdCounts.entries()].map(([reason, n]) => ({ reason, n })).sort((a, b) => b.n - a.n);
+  const holdReasons = [...holdCounts.entries()].map(([reason, v]) => ({ reason, ...v })).sort((a, b) => b.n - a.n);
   const backlog: FlowMetrics['backlog'] = [];
   for (const status of BACKLOG_STATUSES) {
     const of = tasks.filter((t) => t.status === status);
@@ -164,6 +167,7 @@ const RERUN_NAME: Record<RerunReason, string> = { 'no-action-retry': '零工具�
 const STATUS_NAME: Partial<Record<TaskStatus, string>> = { pending_confirm: '待确认', todo: '待修改', review: '待验证', blocked: '异常' };
 const sec = (ms: number) => `${Math.round(ms / 1000)} 秒`;
 const hours = (ms: number) => `${(ms / 3_600_000).toFixed(1)} 小时`;
+const utc = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace('T', ' ');
 
 /** 流程体检段落：把各项目的流程指标写成给审查会话看的文字；没有数据返回空串 */
 export function flowSection(projects: { name: string; metrics: FlowMetrics }[]): string {
@@ -179,7 +183,7 @@ export function flowSection(projects: { name: string; metrics: FlowMetrics }[]):
       if (m.reruns.length) lines.push(`- 自动重跑（花费已计入阶段合计）：${m.reruns.map((r) => `${RERUN_NAME[r.reason]} ${r.n} 次，${r.costUsd === null ? '花费未记录' : `花费 ${r.costUsd} 美元`}`).join('；')}`);
       const o = m.outcomes;
       if (o.gated) lines.push(`- 门禁结论（每个任务最近一次）${o.gated} 个：通过 ${o.pass}，需要人工验收 ${o.unverified}，未通过 ${o.fail}`);
-      if (m.holdReasons.length) lines.push(`- 转人工的原因（最近一次门禁的 hold，按任务计）：${m.holdReasons.slice(0, 5).map((r) => `${r.n} 个：${r.reason}`).join('；')}`);
+      if (m.holdReasons.length) lines.push(`- 转人工的原因（最近一次门禁的 hold，按任务计）：${m.holdReasons.slice(0, 5).map((r) => `${r.n} 个：${r.reason}（门禁时间 ${utc(r.firstAt)} ~ ${utc(r.lastAt)} UTC）`).join('；')}`);
       for (const b of m.backlog) lines.push(`- 积压：${STATUS_NAME[b.status] ?? b.status} ${b.n} 个，最久已停留 ${hours(b.oldestMs)}`);
       for (const r of m.analyzeStuck.reasons.slice(0, 3)) lines.push(`- 生成规格失败 ${r.n} 个：${r.reason}`);
       return lines.join('\n');

@@ -7,6 +7,12 @@ import { isActionable, needsReview, type Observation, type ObservationIssue, typ
 const MAX_RECORDS = 500;
 /** 带 key 的问题标为已解决后的静默期 */
 const RESOLVED_QUIET_MS = 24 * 3_600_000;
+/** 推送成功后等 Orca 回执的时长：超时没回执按派发失败（如额度用完）处理，之后按指数退避重发 */
+export const ORCA_ACK_TIMEOUT_MS = 30 * 60_000;
+/** 每轮（创建或复发以来）最多推送次数：推满仍无回执就停发，留在台账等人处理 */
+export const ORCA_MAX_SENDS = 4;
+/** 同时等回执的记录上限：积压不一次全放出去，免得 Orca 并发起多个诊断撞额度 */
+export const ORCA_MAX_IN_FLIGHT = 2;
 
 /** 观察台账持久化：data/observations.json，与 History 同构（原子写、节流、change 事件、全局上限） */
 export class ObservationStore extends EventEmitter {
@@ -138,7 +144,13 @@ export class ObservationStore extends EventEmitter {
       recurred.resolvedAt = undefined;
       recurred.proposalId = undefined;
       recurred.updatedAt = now;
-      if (isActionable(recurred)) recurred.orcaNotifyAt = now;
+      if (isActionable(recurred)) {
+        // 复发是新一轮交接：推送次数和回执从头算
+        recurred.orcaNotifyAt = now;
+        delete recurred.orcaSentAt;
+        delete recurred.orcaSends;
+        delete recurred.orcaAckAt;
+      }
       this.scheduleSave();
       this.emit('change');
       this.emit('new-observation');
@@ -159,15 +171,42 @@ export class ObservationStore extends EventEmitter {
     return structuredClone(rec);
   }
 
-  pendingOrcaNotifications(): Observation[] {
-    return structuredClone(this.records.filter((r) => r.orcaNotifyAt !== undefined && isActionable(r)).slice(0, 10));
+  /**
+   * 现在该推送的记录：从未推送成功的，或推送后过了退避期仍没回执、且没推满上限的。
+   * webhook 返回成功只说明 Orca 收下了事件，派发仍可能因额度失败，所以要等回执才算交接完成。
+   */
+  pendingOrcaNotifications(now = Date.now()): Observation[] {
+    const waiting = this.records.filter((r) => r.orcaNotifyAt !== undefined && isActionable(r));
+    const inFlight = waiting.filter((r) => r.orcaSentAt !== undefined && now - r.orcaSentAt < ORCA_ACK_TIMEOUT_MS).length;
+    const room = Math.max(0, ORCA_MAX_IN_FLIGHT - inFlight);
+    const due = waiting.filter((r) => {
+      const sends = r.orcaSends ?? 0;
+      if (sends >= ORCA_MAX_SENDS) return false;
+      return r.orcaSentAt === undefined || now - r.orcaSentAt >= ORCA_ACK_TIMEOUT_MS * 2 ** (sends - 1);
+    });
+    // 从没推出去的排在重发前面，免得几条反复超时的记录把新记录一直挡在后面
+    due.sort((a, b) => (a.orcaSends ?? 0) - (b.orcaSends ?? 0));
+    return structuredClone(due.slice(0, room));
   }
 
-  confirmOrcaNotification(id: string, at: number): void {
+  /** webhook 推送成功：记下时间和次数，保留待通知，直到 Orca 回执 */
+  markOrcaSent(id: string, at: number, now = Date.now()): void {
     const record = this.records.find((r) => r.id === id && r.orcaNotifyAt === at);
     if (!record) return;
+    record.orcaSentAt = now;
+    record.orcaSends = (record.orcaSends ?? 0) + 1;
+    this.scheduleSave();
+  }
+
+  /** Orca 诊断结束的回执：不论结论（已存提案、无需修改、不归工具）都停止重发 */
+  ackOrca(id: string, now = Date.now()): Observation {
+    const record = this.records.find((r) => r.id === id);
+    if (!record) throw new Error('问题不存在');
+    record.orcaAckAt = now;
     delete record.orcaNotifyAt;
     this.scheduleSave();
+    this.emit('change');
+    return structuredClone(record);
   }
 
   setStatus(id: string, status: ObservationStatus, now = Date.now()): Observation | undefined {

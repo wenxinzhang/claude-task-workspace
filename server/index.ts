@@ -10,6 +10,7 @@ import { Queue } from './queue.ts';
 import { AttachmentCache, MAX_UPLOAD_BYTES } from './attachments.ts';
 import { Deployer, DEPLOY_REPAIR_SCHEMA, deployRepairPrompt } from './deploy.ts';
 import { runAgent } from './agent.ts';
+import { loadEvoDispatch } from './galaxy-evo.ts';
 import { History, aiRecordFromTask } from './history.ts';
 import { listLibrarySkills, listSkills, skillLibraryProblem } from './skills.ts';
 import { authArgs, branches, checkout, commitsBetween, git, repoInfo, setRemote, syncRemote, type RepoInfo, type SyncResult } from './git.ts';
@@ -24,19 +25,46 @@ import { dayKey, dueProjects } from './schedule.ts';
 import { validateProjectPatch, validateSettingsPatch } from './validate.ts';
 import { STATUSES, type Project, type Task, type TaskStatus } from './types.ts';
 import { createObserver } from './observer.ts';
+import { takeObserverWebhook } from './observe-notify.ts';
 import { registerObserverRoutes } from './observe-api.ts';
 import { githubRepository } from './observation-issue.ts';
 import { effectiveAttribution } from './observe-types.ts';
 import { registerScreenshotRoutes } from './screenshot-diagnose.ts';
+import { createOrcaProviderLink } from './orca-provider.ts';
 
 const PORT = Number(process.env.PORT ?? 5174);
 const HOST = '127.0.0.1'; // 仅本机访问，无鉴权
 const root = process.cwd();
+const orcaWebhook = takeObserverWebhook();
 
 const store = new Store(path.join(root, 'data'));
+const orcaProvider = createOrcaProviderLink();
 store.recoverInterrupted();
+const evo = loadEvoDispatch(store, process.env.ABU_EVO_WINDOW_FILE);
 const attachments = new AttachmentCache(path.join(root, 'data', 'attachments'), (projectId) => store.feishuCreds(projectId));
-const queue = new Queue(store, attachments);
+function refreshOrcaProvider(projectId: string) {
+  if (!orcaProvider.isLinked(projectId)) return;
+  return orcaProvider.refresh(projectId, () => store.getProject(projectId)?.exec.provider, (provider) => {
+    store.updateProject(projectId, { exec: { provider } });
+  });
+}
+
+async function refreshLinkedProvider() {
+  const linked = store.listProjects().find((project) => orcaProvider.isLinked(project.id));
+  if (linked) await refreshOrcaProvider(linked.id);
+}
+let providerSyncError = '';
+function syncProviderInBackground() {
+  return refreshLinkedProvider().then(
+    () => { providerSyncError = ''; },
+    (error: Error) => {
+      if (error.message !== providerSyncError) console.warn('Orca 代理同步失败：' + error.message);
+      providerSyncError = error.message;
+    },
+  );
+}
+
+const queue = new Queue(store, attachments, runAgent, refreshOrcaProvider);
 const deployer = new Deployer();
 // 部署进行中（含部署智能体修代码）时队列不取新任务：两个写权限智能体不能同时改同一个代码目录；
 // 部署结束时下面的 status 监听会再 tick 一次，把等着的任务接上
@@ -51,7 +79,7 @@ function broadcast(event: string, data: unknown) {
   const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const c of clients) c.write(payload);
 }
-const observer = createObserver({ root, store, queue, deployer, onBroadcast: broadcast });
+const observer = createObserver({ root, store, queue, deployer, orcaWebhook, onBroadcast: broadcast });
 
 const app = express();
 app.use(express.json({ limit: '1mb' }));
@@ -67,7 +95,7 @@ function publicSettings() {
 
 /** 发给页面的项目信息：飞书 App Secret、Git 密码只告知是否已填 */
 const publicProject = <T extends Project | undefined>(p: T): T =>
-  p ? { ...p, feishu: { ...p.feishu, appSecret: p.feishu.appSecret ? SECRET_MASK : '' }, git: { ...p.git, password: p.git.password ? SECRET_MASK : '' } } : p;
+  p ? { ...p, orcaProviderLinked: orcaProvider.isLinked(p.id), feishu: { ...p.feishu, appSecret: p.feishu.appSecret ? SECRET_MASK : '' }, git: { ...p.git, password: p.git.password ? SECRET_MASK : '' } } : p;
 const publicProjects = () => store.listProjects().map(publicProject);
 
 /** 页面原样传回的掩码不是新密钥，丢弃后保留已保存的值 */
@@ -155,10 +183,20 @@ deployer.on('log', (e) => {
 });
 queue.on('status', () => broadcast('queue', queue.allStatus()));
 // 一轮 AI 修复结束：按任务事实落执行记录；早期失败（没有实现阶段事实）不记
-queue.on('run-end', (id: string) => {
+queue.on('run-end', (id: string, handingOff?: boolean) => {
   const t = store.get(id);
   if (t?.evidence?.implement) history.add(aiRecordFromTask(t));
-  observer.onRunEnd(id);
+  if (!handingOff) {
+    observer.onRunEnd(id);
+    if (evo && t?.evo?.claimed) {
+      try {
+        evo.record(id);
+        void evo.retry(t.evo.id).catch(() => store.appendLog(id, 'Evo 回报未送达，已保留待重试回报'));
+      } catch {
+        store.appendLog(id, 'Evo 回报无法写入本地台账');
+      }
+    }
+  }
 });
 // 任务每次换阶段都按新阶段回写飞书（项目开启回写时）；没有对应取值的阶段不写
 store.on('status', (id: string) =>
@@ -171,6 +209,7 @@ app.get('/api/events', (req, res) => {
   res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
   res.flushHeaders();
   clients.add(res);
+  void syncProviderInBackground();
   res.write(`event: projects\ndata: ${JSON.stringify(publicProjects())}\n\n`);
   res.write(`event: tasks\ndata: ${JSON.stringify(store.list().map(brief))}\n\n`);
   res.write(`event: queue\ndata: ${JSON.stringify(queue.allStatus())}\n\n`);
@@ -196,7 +235,10 @@ app.put(
 );
 
 // ---------- 项目 ----------
-app.get('/api/projects', wrap(() => publicProjects()));
+app.get('/api/projects', wrap(async () => {
+  await syncProviderInBackground();
+  return publicProjects();
+}));
 
 app.post(
   '/api/projects',
@@ -210,9 +252,21 @@ app.post(
 
 app.put(
   '/api/projects/:id',
-  wrap((req) => {
+  wrap(async (req) => {
     const p = mustGetProject(req.params.id);
-    return publicProject(store.updateProject(p.id, dropMaskedSecret(validateProjectPatch(req.body))));
+    const patch = dropMaskedSecret(validateProjectPatch(req.body));
+    const checkWorkdir = () => {
+      if (patch.workdir !== undefined && patch.workdir !== mustGetProject(p.id).workdir && queue.isBusy(p.id)) {
+        throw new Error('任务正在执行或交接，请在结束后再修改代码目录');
+      }
+    };
+    checkWorkdir();
+    return orcaProvider.update(p.id, p.exec.provider, patch.exec?.provider, () => {
+      checkWorkdir();
+      const saved = store.updateProject(p.id, patch);
+      if (!saved) throw new Error('项目已不存在');
+      return publicProject(saved);
+    });
   }),
 );
 
@@ -276,7 +330,16 @@ app.post(
       byTitle.set(t.title.trim(), t);
     }
     let created = 0;
+    let excluded = 0;
+    const excludedTitles: string[] = [];
     for (const r of records) {
+      // 在收件箱里甄别删掉过的记录：不再导入
+      if (store.isExcluded(project.id, r.recordId, r.title)) {
+        excluded++;
+        // 按标题排除可能碰上同名的新记录：把标题带回去给人看一眼
+        if (excludedTitles.length < 5) excludedTitles.push(r.title.trim());
+        continue;
+      }
       const existing = byId.get(r.recordId) ?? byTitle.get(r.title.trim());
       if (existing) {
         // 已导入的任务补上附件信息（旧版本导入时没有保存）
@@ -300,13 +363,28 @@ app.post(
     }
     // 反方向同步：飞书上已是测试通过、或被退回待修改的任务，在看板上跟着移动
     const synced = pullFeishuStatus(store, mustGetProject(project.id), all);
-    return { total: all.length, matched: records.length, created, skipped: records.length - created, synced };
+    return { total: all.length, matched: records.length, created, skipped: records.length - created - excluded, excluded, excludedTitles, synced };
     } catch (e) {
       observer.collectImportFailure(req.params.id, e);
       throw e;
     }
   }),
 );
+
+if (evo) {
+  app.post('/api/evo/requests/:id/claim', wrap((req) => {
+    if (req.get('host') !== `${HOST}:${PORT}` || req.get('origin') || !req.is('application/json')) {
+      throw new Error('Evo 领取只接受本机 JSON 请求');
+    }
+    return evo.claim(req.params.id);
+  }));
+  app.post('/api/evo/requests/:id/report', wrap((req) => {
+    if (req.get('host') !== `${HOST}:${PORT}` || req.get('origin') || !req.is('application/json')) {
+      throw new Error('Evo 回报重试只接受本机 JSON 请求');
+    }
+    return evo.retry(req.params.id);
+  }));
+}
 
 // ---------- 任务 ----------
 app.get('/api/tasks/:id', wrap((req) => mustGet(req.params.id)));
@@ -400,11 +478,50 @@ app.delete(
   '/api/tasks/:id',
   wrap((req) => {
     const t = mustGet(req.params.id);
-    if (queue.isRunningTask(t.id)) throw new Error('请先停止正在执行的任务');
+    if (taskBusy(t)) throw new Error('请先停止正在执行的任务');
     for (const a of t.attachments ?? []) attachments.removeUpload(a);
-    store.remove(t.id);
+    // 只删本地：来自飞书的记下这条记录，之后同步不再导入，飞书表格不动
+    store.removeAndExclude(t.id);
   }),
 );
+
+/** 收件箱批量甄别删除：正在执行的任务跳过，其余删掉并排除，返回实际删掉与跳过的数量 */
+app.post(
+  '/api/projects/:id/tasks/delete',
+  wrap((req) => {
+    const project = mustGetProject(req.params.id);
+    const ids: unknown = req.body?.ids;
+    if (!Array.isArray(ids) || !ids.length || !ids.every((x) => typeof x === 'string' && x)) throw new Error('请选择要删除的任务');
+    if (ids.length > 1000) throw new Error('一次最多删除 1000 个任务');
+    let removed = 0;
+    let running = 0;
+    let missing = 0;
+    for (const id of new Set(ids as string[])) {
+      const t = store.get(id);
+      // 只认本项目的任务：别的项目的 id 混进来时不动，计入「已不存在」
+      if (!t || t.projectId !== project.id) {
+        missing++;
+        continue;
+      }
+      if (taskBusy(t)) {
+        running++;
+        continue;
+      }
+      for (const a of t.attachments ?? []) attachments.removeUpload(a);
+      store.removeAndExclude(t.id);
+      removed++;
+    }
+    return { removed, running, missing };
+  }),
+);
+
+/**
+ * 不能删除的任务：队列正在跑它，或状态是执行中 / 测试中。
+ * 与收件箱、任务抽屉隐藏删除按钮的条件一致（前端另加「队列当前任务」，与 isRunningTask 同义）
+ */
+function taskBusy(t: Task): boolean {
+  return queue.isRunningTask(t.id) || t.status === 'in_progress' || t.status === 'testing';
+}
 
 app.post(
   '/api/tasks/:id/analyze',
@@ -439,6 +556,18 @@ app.post(
     if (text.length > 4000) throw new Error('追加的指令不能超过 4000 字');
     queue.followUp(t.id, text);
     return brief(mustGet(t.id));
+  }),
+);
+
+app.post(
+  '/api/tasks/:id/takeover',
+  wrap(async (req) => {
+    const task = mustGet(req.params.id);
+    await refreshOrcaProvider(task.projectId);
+    const project = mustGetProject(task.projectId);
+    if (req.body?.provider !== project.exec.provider) throw new Error('默认代理已变化，请确认新代理后再点接管');
+    queue.takeover(task.id, project.exec.provider, req.body?.startedAt);
+    return queue.status(task.projectId);
   }),
 );
 
@@ -489,7 +618,8 @@ app.post(
       if (open.length) throw new Error(`规格里还有 ${open.length} 个问题没有回答，回答后才能确认`);
     }
     // 验收通过或重新执行后，之前的人工确认事项不再适用
-    const extra: Partial<Task> = { error: undefined, manualChecks: undefined, followUp: undefined };
+    // 人工动过的任务不再走网关故障的自动重试
+    const extra: Partial<Task> = { error: undefined, manualChecks: undefined, followUp: undefined, transientRetry: undefined };
     if (rule.to === 'todo') {
       extra.order = Date.now();
       // 进入待办即确认：记下确认的是哪一版规格
@@ -942,13 +1072,17 @@ app.post(
 // ---------- 定时启动队列 ----------
 // 每 20 秒看一次有没有到点的项目；每个项目每天只触发一次
 const scheduleFired = new Map<string, string>();
+void syncProviderInBackground();
 setInterval(() => {
+  void syncProviderInBackground();
   const now = new Date();
   for (const p of dueProjects(store.listProjects(), now, scheduleFired)) {
     scheduleFired.set(p.id, dayKey(now));
     console.log('[' + now.toLocaleString('zh-CN', { hour12: false }) + '] 定时启动队列：' + p.name);
     queue.startScheduled(p.id);
   }
+  // 网关临时故障的自动重试：到点的任务重新生成规格或重新执行
+  queue.retryDue(now.getTime());
 }, 20_000);
 
 // ---------- 生产模式静态文件 ----------
@@ -961,6 +1095,8 @@ if (fs.existsSync(dist)) {
 app.listen(PORT, HOST, () => {
   console.log(`任务工作台服务已启动：http://${HOST}:${PORT}`);
   console.log(`状态列：${STATUSES.join(' → ')}`);
+  // 没有地址时记录照常保存但不会交给 Orca，启动时明确提示，避免台账悄悄堆积
+  if (!orcaWebhook) console.warn('未配置或无法识别 ABU_ORCA_OBSERVER_WEBHOOK：观察记录只保存在本机，不会通知 Orca。把地址注入该环境变量后重启看板即可');
 });
 
 const shutdown = () => {

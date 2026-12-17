@@ -1,6 +1,6 @@
 import { claudeDriver } from './claude.ts';
 import { codexDriver } from './codex.ts';
-import { runProcess } from './shell.ts';
+import { ProcessTerminationError, runProcess } from './shell.ts';
 import type { ExecConfig, Provider, RunEvidence, Stage } from './types.ts';
 
 /** 一次代理会话的请求。access 是能力声明：read 只读代码，write 可改文件、可执行命令 */
@@ -198,6 +198,7 @@ export async function runAgent(req: AgentRequest, driver: Driver = DRIVERS[req.e
     if (!text) return { ok: false, text: '代理没有任何输出', evidence: evidence() };
     return { ok: true, text, structured: req.schema ? extractJson(text) : undefined, evidence: evidence() };
   } catch (e) {
+    if (e instanceof ProcessTerminationError) throw e;
     return { ok: false, text: `无法启动代理：${e instanceof Error ? e.message : String(e)}`, evidence: evidence() };
   } finally {
     plan.cleanup?.();

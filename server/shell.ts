@@ -45,13 +45,37 @@ export function resolveCli(name: string, envVar: string, pathEnv = process.env.P
   throw new Error(`未找到 ${name} 可执行文件，请确认已安装，或设置环境变量 ${envVar}`);
 }
 
-export function killTree(child: ChildProcess) {
-  if (child.exitCode !== null || !child.pid) return;
-  if (process.platform === 'win32') {
-    execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], () => {});
-  } else {
-    child.kill('SIGTERM');
+export class ProcessTerminationError extends Error {
+  constructor() {
+    super('无法确认旧进程树已停止，请检查残留进程后再继续');
   }
+}
+
+const detached = process.platform !== 'win32';
+
+function trackTermination(child: ChildProcess) {
+  let pending: Promise<boolean> | undefined;
+  return {
+    stop() {
+      if (pending || !child.pid) return;
+      const pid = child.pid;
+      if (detached) {
+        try {
+          process.kill(-pid, 'SIGKILL');
+          pending = Promise.resolve(true);
+        } catch (error) {
+          pending = Promise.resolve((error as NodeJS.ErrnoException).code === 'ESRCH');
+        }
+      } else {
+        pending = new Promise((resolve) => {
+          execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, timeout: 10_000 }, (error) => resolve(!error));
+        });
+      }
+    },
+    async wait() {
+      if (pending && !(await pending)) throw new ProcessTerminationError();
+    },
+  };
 }
 
 export interface ProcOptions {
@@ -79,12 +103,14 @@ export interface ProcResult {
 
 /** 运行一个子进程，按行回调 stdout；超时或手动停止时结束整个进程树 */
 export function runProcess(o: ProcOptions): Promise<ProcResult> {
+  if (o.signal?.aborted) return Promise.resolve({ code: null, stderrTail: '', timedOut: false });
   return new Promise((resolve, reject) => {
     let child: ChildProcess;
     try {
       child = spawn(o.bin, o.args, {
         cwd: o.cwd,
         windowsHide: true,
+        detached,
         stdio: ['pipe', 'pipe', 'pipe'],
         shell: o.shell ?? false,
         env: o.env ?? process.env,
@@ -98,15 +124,16 @@ export function runProcess(o: ProcOptions): Promise<ProcResult> {
     let buffer = '';
     let stderr = '';
     let timedOut = false;
+    const termination = trackTermination(child);
 
     const timer = setTimeout(() => {
       timedOut = true;
       log(`执行超时（${Math.round(o.timeoutMs / 60000)} 分钟），终止进程`);
-      killTree(child);
+      termination.stop();
     }, o.timeoutMs);
     const onAbort = () => {
       log('已手动停止');
-      killTree(child);
+      termination.stop();
     };
     o.signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -134,7 +161,7 @@ export function runProcess(o: ProcOptions): Promise<ProcResult> {
       clearTimeout(timer);
       o.signal?.removeEventListener('abort', onAbort);
       if (buffer.trim()) o.onLine(buffer.trim());
-      resolve({ code, stderrTail: stderr.trim().split('\n').slice(-5).join('\n'), timedOut });
+      void termination.wait().then(() => resolve({ code, stderrTail: stderr.trim().split('\n').slice(-5).join('\n'), timedOut }), reject);
     });
 
     // 子进程提前退出时写 stdin 会触发 EPIPE，退出原因由 close 事件报告
@@ -149,15 +176,17 @@ export function runShell(
   opts: { cwd: string; timeoutMs: number; log: (l: string) => void; signal: AbortSignal; label: string; env?: Record<string, string> },
 ): Promise<number | null> {
   const { cwd, timeoutMs, log, signal, label } = opts;
-  return new Promise((resolve) => {
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise((resolve, reject) => {
     log(`$ ${command}`);
     // env 里的值（服务器账号密码等）只进子进程的环境变量，不写进日志
-    const child = spawn(command, { cwd, shell: true, windowsHide: true, env: opts.env ? { ...process.env, ...opts.env } : undefined });
+    const child = spawn(command, { cwd, shell: true, windowsHide: true, detached, env: opts.env ? { ...process.env, ...opts.env } : undefined });
+    const termination = trackTermination(child);
     const timer = setTimeout(() => {
       log(`${label}超时（${Math.round(timeoutMs / 60000)} 分钟），终止进程`);
-      killTree(child);
+      termination.stop();
     }, timeoutMs);
-    const onAbort = () => killTree(child);
+    const onAbort = () => termination.stop();
     signal.addEventListener('abort', onAbort, { once: true });
 
     let pending = '';
@@ -175,7 +204,7 @@ export function runShell(
       signal.removeEventListener('abort', onAbort);
       if (pending.trim()) log(pending);
       log(`${label}退出码 ${code}`);
-      resolve(code);
+      void termination.wait().then(() => resolve(code), reject);
     });
   });
 }

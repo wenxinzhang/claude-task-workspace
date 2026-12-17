@@ -143,6 +143,16 @@ export function registerObserverRoutes(app: Express, observer: Observer, issueOp
     if (!updated) throw new Error('问题不存在');
     return updated;
   }));
+  // Orca 诊断结束后回执（已存提案、无需修改、不归工具都要回），看板据此停止重发；没回执的超时后按退避重发
+  app.post('/api/observations/:id/orca-ack', wrap((req) => {
+    const host = req.get('host')?.toLowerCase();
+    const origin = req.get('origin')?.toLowerCase();
+    if (!host || !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/.test(host) ||
+      (origin && origin !== `http://${host}` && origin !== `https://${host}`)) {
+      throw new Error('回执只接受本机请求');
+    }
+    return observer.observations.ackOrca(req.params.id);
+  }));
   app.post('/api/observations/clear', wrap(() => ({ cleared: observer.clearObservations() })));
   // 使用事件：前端上报（形状非法或采集已关闭即拒），以及摩擦指标查询与手动采集
   app.post('/api/usage/events', wrap((req) => {

@@ -17,10 +17,14 @@ export function implementArgs(exec: ExecConfig): string[] {
   return args;
 }
 
-/** 只读阶段：只开放读代码的工具；指定了 skill 时才开放 Skill 工具，skill 内的命令仍受只读限制 */
+/**
+ * 只读阶段：只开放读代码的工具；指定了 skill 时才开放 Skill 工具，skill 内的命令仍受只读限制。
+ * 项目白名单里的 MCP 工具（mcp__ 开头，如知识库查询）也放行，命令行和写文件规则不放行。
+ */
 function readOnlyArgs(exec: ExecConfig, skills: string[]): string[] {
   const args = ['--tools', skills.length ? 'Read,Grep,Glob,Skill' : 'Read,Grep,Glob', '--permission-mode', 'dontAsk'];
-  if (skills.length) args.push('--allowedTools', ...skills.map((s) => `Skill(${s})`));
+  const allowed = [...skills.map((s) => `Skill(${s})`), ...splitTools(exec.allowedTools).filter((t) => t.startsWith('mcp__'))];
+  if (allowed.length) args.push('--allowedTools', ...allowed);
   if (exec.model) args.push('--model', exec.model);
   return args;
 }
