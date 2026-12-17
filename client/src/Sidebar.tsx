@@ -3,12 +3,13 @@ import type { Project } from './api.ts';
 import { Icon } from './Icon.tsx';
 import logoMark from './assets/fuxing-fde-mark.png';
 
-export type View = 'projects' | 'inbox' | 'board' | 'history' | 'observer';
+export type View = 'projects' | 'inbox' | 'board' | 'calendar' | 'history' | 'observer';
 
 export const VIEW_LABEL: Record<View, string> = {
   projects: '项目管理',
   inbox: '任务收件箱',
   board: '任务看板',
+  calendar: '修复日历',
   history: '执行记录',
   observer: '观察者',
 };
@@ -17,6 +18,7 @@ export const VIEW_LABEL: Record<View, string> = {
 const WORKSPACE: { key: View; icon: string }[] = [
   { key: 'inbox', icon: 'inbox' },
   { key: 'board', icon: 'board' },
+  { key: 'calendar', icon: 'calendar' },
   { key: 'history', icon: 'clock' },
 ];
 

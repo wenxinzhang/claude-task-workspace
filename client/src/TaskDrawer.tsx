@@ -115,7 +115,8 @@ export function TaskDrawer({ task, project, running, queue, onClose, onConfirmed
     await api(`/api/tasks/${task.id}/${name}`, 'POST');
   };
   const remove = async () => {
-    if (!confirm(`删除任务「${task.title}」？`)) return;
+    const note = task.source === 'feishu' ? '只删本地，飞书表格不动；以后同步不再导入这条记录。' : '';
+    if (!confirm(`删除任务「${task.title}」？\n${note}删除后无法恢复。`)) return;
     await api(`/api/tasks/${task.id}`, 'DELETE');
     onClose();
   };
@@ -232,7 +233,16 @@ export function TaskDrawer({ task, project, running, queue, onClose, onConfirmed
               </button>
             )}
             <span className="grow" />
-            {running && (
+            {queue.takeoverProvider && (running || task.followUp) && <span className="pill">正在交接给 {PROVIDER_LABEL[queue.takeoverProvider]}</span>}
+            {running && queue.canTakeover && queue.activeProvider !== project.exec.provider && (
+              <button type="button" className="btn sm" disabled={busy} onClick={() => run(() => api(`/api/tasks/${task.id}/takeover`, 'POST', {
+                provider: project.exec.provider,
+                startedAt: queue.progress?.startedAt,
+              }))}>
+                用 {PROVIDER_LABEL[project.exec.provider]} 接管当前任务
+              </button>
+            )}
+            {running && !queue.takeoverProvider && (
               <button type="button" className="btn btn-danger-text sm" onClick={() => run(() => api('/api/projects/' + task.projectId + '/queue/stop-current', 'POST'))}>
                 停止当前任务
               </button>

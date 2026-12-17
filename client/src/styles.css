@@ -853,7 +853,170 @@ textarea {
   color: var(--err-text);
 }
 
+/* ---------- 修复日历 ---------- */
+.cal-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.cal-title {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 700;
+}
+.cal-nav {
+  display: inline-flex;
+  gap: 4px;
+}
+.cal-chev-left {
+  transform: rotate(90deg);
+}
+.cal-chev-right {
+  transform: rotate(-90deg);
+}
+.cal-summary {
+  margin-left: auto;
+  display: flex;
+  gap: 16px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.cal-summary b {
+  color: var(--ink);
+  margin: 0 2px;
+}
+.cal-filter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+.cal-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.cal-chip:hover {
+  background: #f1ede6;
+}
+.cal-chip.on {
+  border-color: var(--primary);
+  background: var(--primary-softer);
+  color: var(--primary);
+  font-weight: 700;
+}
+.cal-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+.cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  /* 第一行是周几表头，按内容高；之后的日期行至少 118px，展开 +N 时撑高 */
+  grid-template-rows: auto;
+  grid-auto-rows: minmax(118px, auto);
+  border-top: 1px solid var(--line);
+  border-left: 1px solid var(--line);
+  background: var(--card);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.cal-grid > .cal-week {
+  min-height: 0;
+  padding: 8px 0;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--muted);
+  background: var(--panel);
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.cal-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 6px 6px 8px;
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.cal-cell.out {
+  background: var(--bg);
+}
+.cal-cell.out .cal-day,
+.cal-cell.out .cal-item {
+  opacity: 0.55;
+}
+.cal-cell-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 2px;
+}
+.cal-day {
+  font-size: 15px;
+  padding: 0 4px;
+}
+.cal-cell.today .cal-day {
+  background: var(--primary);
+  color: #fff;
+  border-radius: 6px;
+  font-weight: 700;
+}
+.cal-count {
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--ok-bg);
+  color: var(--ok-text);
+  font-size: 12px;
+  font-weight: 700;
+  text-align: center;
+}
+.cal-item {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border: 0;
+  border-left: 3px solid var(--pc, var(--blue));
+  border-radius: 4px;
+  background: var(--blue-bg);
+  padding: 2px 6px;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.cal-item:hover {
+  filter: brightness(0.96);
+}
+.cal-item-text {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.cal-more {
+  align-self: flex-start;
+  border: 0;
+  background: var(--gray-bg);
+  color: var(--gray-text);
+  border-radius: 4px;
+  padding: 1px 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
 /* ---------- 项目管理 ---------- */
+.calendar-page,
 .projects-page,
 .records-page,
 .board-page {
@@ -1005,6 +1168,78 @@ textarea {
 .inbox-item.active {
   background: var(--primary-softer);
   border-left-color: var(--primary);
+}
+/* 甄别删除：每行左侧勾选框、右下角删除按钮；选中态与边框挪到整行上 */
+.inbox-bulk {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 18px 10px 21px;
+  font-size: 13px;
+}
+.inbox-bulk .grow {
+  flex: 1;
+}
+label.inbox-check {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.inbox-row {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  border-left: 3px solid transparent;
+  border-bottom: 1px solid var(--line-soft);
+}
+.inbox-row:hover {
+  background: #f3efe9;
+}
+.inbox-row.active {
+  background: var(--primary-softer);
+  border-left-color: var(--primary);
+}
+.inbox-row .inbox-item {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  padding: 14px 44px 14px 8px;
+}
+.inbox-row .inbox-item:hover {
+  background: none;
+}
+.inbox-row-check {
+  flex: none;
+  margin: 16px 0 0 15px;
+  cursor: pointer;
+}
+.inbox-row-del {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  display: inline-flex;
+  padding: 5px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0;
+}
+.inbox-row:hover .inbox-row-del,
+.inbox-row:focus-within .inbox-row-del {
+  opacity: 1;
+}
+/* 触屏没有悬停：删除按钮一直显示 */
+@media (hover: none) {
+  .inbox-row-del {
+    opacity: 1;
+  }
+}
+.inbox-row-del:hover:not(:disabled) {
+  background: var(--err-bg);
+  color: var(--err-text);
 }
 .inbox-item-top {
   display: flex;

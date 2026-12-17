@@ -616,28 +616,40 @@ export function ProjectSettings({ project }: { project: Project }) {
 
 /** 执行设置：按项目保存，在「项目管理 → 配置」里，与项目信息并列 */
 export function ExecSettings({ project }: { project: Project }) {
-  const [e, setE] = useState<ExecConfig>(project.exec);
-  // 只在切换项目时重置；SSE 推送项目变化时不覆盖正在编辑的内容
-  useEffect(() => {
-    setE(project.exec);
-  }, [project.id]); // eslint-disable-line react-hooks/exhaustive-deps
-  const setExec = <K extends keyof ExecConfig>(k: K, v: ExecConfig[K]) => setE({ ...e, [k]: v });
-
-  // 改完自动保存：勾选、下拉立即生效，输入框停顿后保存
-  const state = useAutoSave(e, async (v) => {
+  const { provider, ...initial } = project.exec;
+  const [settings, setSettings] = useState(initial);
+  const [switchingProvider, setSwitchingProvider] = useState(false);
+  const [providerError, setProviderError] = useState('');
+  const e = { ...settings, provider };
+  const setExec = <K extends keyof typeof settings>(k: K, v: (typeof settings)[K]) => setSettings({ ...settings, [k]: v });
+  const state = useAutoSave(settings, async (v) => {
     await api<Project>(`/api/projects/${project.id}`, 'PUT', { exec: v });
   });
+
+  const selectProvider = async (next: ExecConfig['provider']) => {
+    setSwitchingProvider(true);
+    setProviderError('');
+    try {
+      await api<Project>(`/api/projects/${project.id}`, 'PUT', { exec: { provider: next } });
+    } catch (error) {
+      setProviderError((error as Error).message);
+    } finally {
+      setSwitchingProvider(false);
+    }
+  };
 
   return (
     <section className="settings">
       <h2 className="bar-title">代理与权限</h2>
       <label>
         编码代理
-        <select value={e.provider} onChange={(ev) => setExec('provider', ev.target.value as ExecConfig['provider'])}>
+        <select value={e.provider} disabled={switchingProvider} onChange={(ev) => void selectProvider(ev.target.value as ExecConfig['provider'])}>
           <option value="claude">Claude Code（claude 命令）</option>
           <option value="codex">Codex CLI（codex 命令）</option>
-          <option value="custom">本地命令行代理（自定义命令）</option>
+          {!project.orcaProviderLinked && <option value="custom">本地命令行代理（自定义命令）</option>}
         </select>
+        {providerError && <small className="error">{providerError}</small>}
+        {project.orcaProviderLinked && <small className="muted">与 Orca 观察者诊断双向同步。切换用于下一轮。要更换当前任务的代理，请在任务详情点「接管当前任务」。</small>}
         <small className="muted">生成规格、实现、验证三个阶段都由它执行。队列执行第一个任务前会先用这里的配置自检一次：让代理读一个文件、执行一条命令，读不到文件就不开始。</small>
       </label>
       {e.provider === 'claude' && (

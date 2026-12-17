@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { IDLE_QUEUE, useLive, type Project } from './api.ts';
 import { Board } from './Board.tsx';
+import { Calendar } from './Calendar.tsx';
 import { Guide, guideSeen } from './Guide.tsx';
 import { Icon } from './Icon.tsx';
 import { Inbox } from './Inbox.tsx';
@@ -12,6 +13,9 @@ import { Sidebar, VIEW_LABEL, type View } from './Sidebar.tsx';
 import { TaskDrawer } from './TaskDrawer.tsx';
 import { TopBar } from './TopBar.tsx';
 import { initUsageCollect, installUsageClicks, track } from './usage.ts';
+
+// 项目列表未到时传给日历的空数组：固定引用，免得每次渲染都让日历的统计重算
+const NO_PROJECTS: Project[] = [];
 
 const LAST_PROJECT_KEY = 'lastProjectId';
 const readLast = () => {
@@ -140,7 +144,8 @@ export function App() {
   );
 
   // 选中的项目不存在（首次打开、已删除、已归档）时回退到第一个未归档项目
-  const activeProjects = projects?.filter((p) => !p.archived);
+  // 只在项目列表变化时重新过滤：日历的色标、筛选与按天统计都以它为依赖，引用稳定才不会随每次推送重算
+  const activeProjects = useMemo(() => projects?.filter((p) => !p.archived), [projects]);
   const project = activeProjects?.find((p) => p.id === projectId) ?? activeProjects?.[0];
   useEffect(() => {
     if (project && project.id !== projectId) setProjectId(project.id);
@@ -197,7 +202,8 @@ export function App() {
         ) : (
           <TopBar
             project={project}
-            crumb={`${project.name} / ${VIEW_LABEL[view]}`}
+            // 修复日历默认汇总全部项目，面包屑不挂在当前项目下，免得误以为只看这一个
+            crumb={view === 'calendar' ? VIEW_LABEL.calendar : `${project.name} / ${VIEW_LABEL[view]}`}
             busy={!!queue.currentId}
             deploy={deploys[project.id]}
             stamp={commitStamp}
@@ -245,6 +251,17 @@ export function App() {
             </div>
           ) : view === 'history' ? (
             <Records project={project} tasks={projectTasks} queue={queue} history={history[project.id] ?? []} onOpenTask={setOpenId} />
+          ) : view === 'calendar' ? (
+            <Calendar
+              projects={activeProjects ?? NO_PROJECTS}
+              tasks={tasks}
+              onOpenTask={(pid, tid) => {
+                // 任务抽屉按当前项目渲染：先切到任务所属项目再打开。select 会清 openId，顺序不能反
+                if (!(activeProjects ?? []).some((p) => p.id === pid) || !tasks.some((t) => t.id === tid)) return;
+                select(pid, 'calendar');
+                setOpenId(tid);
+              }}
+            />
           ) : view === 'board' ? (
             <Board project={project} tasks={projectTasks} queue={queue} deploy={deploys[project.id]} onConfigure={() => openProjectConfig(project.id)} setOpenId={setOpenId} />
           ) : (

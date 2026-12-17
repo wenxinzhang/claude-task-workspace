@@ -56,11 +56,15 @@ export function Inbox({ project, tasks, queue, deploy, onOpenTask, onConfigure }
   const pendingSpec = useRef<{ id: string; spec: NonNullable<TaskBrief['spec']> } | null>(null);
   const savingSpec = useRef(0);
   const [deployErr, setDeployErr] = useState('');
+  // 甄别删除：勾选的任务 id。切项目、切页签时清空，免得删到当前看不见的任务
+  const [checked, setChecked] = useState<Set<string>>(() => new Set());
+  const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
     setSelectedId(null);
     setNotice(null);
     setDetailTab('detail');
+    setChecked(new Set());
   }, [project.id]);
 
   const listed = useMemo(() => {
@@ -76,18 +80,83 @@ export function Inbox({ project, tasks, queue, deploy, onOpenTask, onConfigure }
   const doneCount = tasks.filter((t) => t.status === 'done').length;
   const counts = { open: tasks.length - doneCount, done: doneCount, all: tasks.length };
 
+  // 正在执行的任务不能删：与任务抽屉的「删除」按钮同一口径，服务端也会再拦一次
+  const locked = (t: TaskBrief) => t.status === 'in_progress' || t.status === 'testing' || t.id === queue.currentId;
+  const selectable = listed.filter((t) => !locked(t));
+  // 只认当前列表里还在的：任务被别处删掉或换了页签后，旧的勾选不会被带去删除
+  const checkedIds = selectable.filter((t) => checked.has(t.id)).map((t) => t.id);
+  const allChecked = selectable.length > 0 && checkedIds.length === selectable.length;
+  const toggle = (id: string) =>
+    setChecked((s) => {
+      const n = new Set(s);
+      if (n.has(id)) n.delete(id);
+      else n.add(id);
+      return n;
+    });
+  const toggleAll = () => setChecked(allChecked ? new Set() : new Set(selectable.map((t) => t.id)));
+  const someChecked = checkedIds.length > 0 && !allChecked;
+  // 推送更新后裁掉离开列表或被锁定的勾选：免得它回到列表时自动带着勾，被一起删掉
+  useEffect(() => {
+    setChecked((s) => {
+      const keep = new Set(selectable.map((t) => t.id));
+      const next = new Set([...s].filter((id) => keep.has(id)));
+      return next.size === s.size ? s : next;
+    });
+    // selectable 由 listed 与 queue.currentId 算出，每次渲染都是新数组，有意不放进依赖
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listed, queue.currentId]);
+
   const doImport = async () => {
     setImporting(true);
     setNotice(null);
     try {
-      const r = await api<{ total: number; matched: number; created: number; skipped: number; synced: number }>(`/api/projects/${project.id}/import`, 'POST');
+      const r = await api<{ total: number; matched: number; created: number; skipped: number; excluded?: number; excludedTitles?: string[]; synced: number }>(
+        `/api/projects/${project.id}/import`,
+        'POST',
+      );
       const filtered = r.matched !== r.total ? `，符合过滤条件 ${r.matched} 条` : '';
+      // 按标题排除可能碰上同名的新记录：列出前几条标题，方便核对
+      const titles = r.excludedTitles?.length ? `（${r.excludedTitles.join('、')}${(r.excluded ?? 0) > r.excludedTitles.length ? ' 等' : ''}）` : '';
+      const excluded = r.excluded ? `，跳过已删除 ${r.excluded} 条${titles}` : '';
       const synced = r.synced ? `，按飞书状态移动 ${r.synced} 个任务` : '';
-      setNotice({ text: `共 ${r.total} 条记录${filtered}，新增 ${r.created} 条，跳过已导入 ${r.skipped} 条${synced}` });
+      setNotice({ text: `共 ${r.total} 条记录${filtered}，新增 ${r.created} 条，跳过已导入 ${r.skipped} 条${excluded}${synced}` });
     } catch (e) {
       setNotice({ text: (e as Error).message, error: true });
     } finally {
       setImporting(false);
+    }
+  };
+
+  /** 甄别删除（单条或批量）：只删本地任务，飞书表格不动；来自飞书的记下，以后同步不再导入 */
+  const removeTasks = async (ids: string[]) => {
+    if (!ids.length) return;
+    const one = ids.length === 1 ? tasks.find((t) => t.id === ids[0]) : undefined;
+    const what = one ? `任务「${one.title}」` : `选中的 ${ids.length} 个任务`;
+    if (!confirm(`删除${what}？\n只删本地，飞书表格不动；来自飞书的以后同步不再导入。删除后无法恢复。`)) return;
+    // 要删的任务还有没发出的规格保存：作废它，免得删完再对已不存在的任务发 PATCH 报错
+    // 删除失败时还要把它放回去并照常保存，免得用户的编辑跟着丢掉
+    const parked = pendingSpec.current && ids.includes(pendingSpec.current.id) ? pendingSpec.current : null;
+    if (parked) {
+      window.clearTimeout(specTimer.current);
+      pendingSpec.current = null;
+    }
+    setDeleting(true);
+    setNotice(null);
+    try {
+      const r = await api<{ removed: number; running: number; missing?: number }>(`/api/projects/${project.id}/tasks/delete`, 'POST', { ids });
+      const skipped = r.running ? `，${r.running} 个正在执行，已跳过` : '';
+      const missing = r.missing ? `，${r.missing} 个已不存在` : '';
+      setNotice({ text: `已删除 ${r.removed} 个任务${skipped}${missing}` });
+      // 只去掉这次处理过的：单条删除不清空别的勾选
+      setChecked((s) => new Set([...s].filter((id) => !ids.includes(id))));
+    } catch (e) {
+      if (parked && !pendingSpec.current) {
+        pendingSpec.current = parked;
+        void flushSpec();
+      }
+      setNotice({ text: (e as Error).message, error: true });
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -183,34 +252,91 @@ export function Inbox({ project, tasks, queue, deploy, onOpenTask, onConfigure }
               ['all', '全部'],
             ] as const
           ).map(([key, label]) => (
-            <button key={key} role="tab" aria-selected={tab === key} className={`inbox-tab ${tab === key ? 'active' : ''}`} onClick={() => setTab(key)}>
+            <button
+              key={key}
+              role="tab"
+              aria-selected={tab === key}
+              className={`inbox-tab ${tab === key ? 'active' : ''}`}
+              onClick={() => {
+                setTab(key);
+                setChecked(new Set());
+              }}
+            >
               {label} {counts[key]}
             </button>
           ))}
         </div>
-        {notice && <div className={`notice ${notice.error ? 'error' : ''}`}>{notice.text}</div>}
+        {selectable.length > 0 && (
+          <div className="inbox-bulk">
+            <label className="inbox-check">
+              <input
+                type="checkbox"
+                checked={allChecked}
+                ref={(el) => {
+                  if (el) el.indeterminate = someChecked;
+                }}
+                onChange={toggleAll}
+              />{' '}
+              全选
+            </label>
+            {checkedIds.length > 0 && (
+              <>
+                <span className="muted">已选 {checkedIds.length} 条</span>
+                <span className="grow" />
+                <button className="btn btn-danger-text sm" disabled={deleting} onClick={() => removeTasks(checkedIds)}>
+                  <Icon name="trash" size={14} /> 删除所选
+                </button>
+                <button className="btn btn-ghost sm" disabled={deleting} onClick={() => setChecked(new Set())}>
+                  取消
+                </button>
+              </>
+            )}
+          </div>
+        )}
+        {/* 播报区常驻、只换内容：动态插入的 live region 有的读屏软件不播报 */}
+        <div role="status" aria-live="polite">
+          {notice && <div className={`notice ${notice.error ? 'error' : ''}`}>{notice.text}</div>}
+        </div>
         <div className="inbox-items">
           {listed.map((t) => {
             const pill = STATUS_PILL[t.status];
             const active = selected?.id === t.id;
+            const isLocked = locked(t);
             return (
-              <button key={t.id} className={`inbox-item ${active ? 'active' : ''}`} onClick={() => setSelectedId(t.id)}>
-                <div className="inbox-item-top">
-                  <span className="mono muted">{shortId(t.id)}</span>
-                  {!!t.attachments?.length && (
-                    <span className="muted att-count" title={`${t.attachments.length} 个附件`}>
-                      <Icon name="copy" size={13} /> {t.attachments.length}
-                    </span>
-                  )}
-                </div>
-                <div className="inbox-item-title">{t.title}</div>
-                <div className="inbox-item-meta">
-                  <Icon name="rocket" className="feishu-ico" size={13} />
-                  <span>{t.source === 'feishu' ? '飞书任务' : '手动创建'}</span>
-                  <span className={`pill ${pill.cls}`}>{statusLabel(project, t.status)}</span>
-                  <span className="muted">{fmtDayTime(t.updatedAt)}</span>
-                </div>
-              </button>
+              <div key={t.id} className={`inbox-row ${active ? 'active' : ''}`}>
+                <input
+                  type="checkbox"
+                  className="inbox-row-check"
+                  aria-label={`选择「${t.title}」`}
+                  title={isLocked ? '正在执行，不能删除' : undefined}
+                  disabled={isLocked}
+                  checked={!isLocked && checked.has(t.id)}
+                  onChange={() => toggle(t.id)}
+                />
+                <button type="button" className="inbox-item" onClick={() => setSelectedId(t.id)}>
+                  <div className="inbox-item-top">
+                    <span className="mono muted">{shortId(t.id)}</span>
+                    {!!t.attachments?.length && (
+                      <span className="muted att-count" title={`${t.attachments.length} 个附件`}>
+                        <Icon name="copy" size={13} /> {t.attachments.length}
+                      </span>
+                    )}
+                  </div>
+                  <div className="inbox-item-title">{t.title}</div>
+                  <div className="inbox-item-meta">
+                    <Icon name="rocket" className="feishu-ico" size={13} />
+                    <span>{t.source === 'feishu' ? '飞书任务' : '手动创建'}</span>
+                    <span className={`pill ${pill.cls}`}>{statusLabel(project, t.status)}</span>
+                    {isLocked && <span className="muted">执行中，不能删除</span>}
+                    <span className="muted">{fmtDayTime(t.updatedAt)}</span>
+                  </div>
+                </button>
+                {!isLocked && (
+                  <button type="button" className="inbox-row-del" title="删除（只删本地）" aria-label={`删除「${t.title}」`} disabled={deleting} onClick={() => removeTasks([t.id])}>
+                    <Icon name="trash" size={14} />
+                  </button>
+                )}
+              </div>
             );
           })}
           {listed.length === 0 && (
